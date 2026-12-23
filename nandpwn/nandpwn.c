@@ -261,10 +261,24 @@ int main(int argc, char * argv[])
 		struct { long sec; long nsec; } ts = { 2, 0 };
 		fake_sys(__NR_nanosleep, (int)&ts, 0, 0);
 
+		/*
+		 * If argv[1] was given, run it via sh -c so the caller
+		 * can pass a command without stdin (musl's CRT opens
+		 * /dev/null on fd 0 when adb closes it before exec).
+		 */
 		{
 			char *sh = "/system/bin/sh";
-			char *argvp[] = { sh, (char *)0 };
+			char *argvp[4];
 			char *envp[] = { (char *)0 };
+			if (argc > 1) {
+				argvp[0] = sh;
+				argvp[1] = "-c";
+				argvp[2] = argv[1];
+				argvp[3] = (char *)0;
+			} else {
+				argvp[0] = sh;
+				argvp[1] = (char *)0;
+			}
 			fake_sys(__NR_execve, (int)sh, (int)argvp, (int)envp);
 		}
 

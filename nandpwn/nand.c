@@ -51,12 +51,20 @@ static void raw_write(const char *s, int len)
 	);
 }
 
+int clobber_dma_ok;
+int clobber_polls;
+unsigned int clobber_irq;
+
 int clobber(unsigned long addr, unsigned int pageno)
 {
 	int fd, mode;
 	void *page;
 	volatile struct nfc_mem_regs *mem_regs;
 	volatile struct nfc_regs *regs;
+
+	clobber_dma_ok = 0;
+	clobber_polls = 0;
+	clobber_irq = 0;
 
 	fd = open("/dev/devmem", O_RDWR | O_SYNC);
 	if (fd < 0) {
@@ -80,24 +88,23 @@ int clobber(unsigned long addr, unsigned int pageno)
 	}
 	regs = (volatile struct nfc_regs *)page;
 
-	printf("[+] Firing DMA: page 0x%04x -> phys 0x%08lx\n", pageno, addr);
+	printf("[D] NAND revision = 0x%08x\n", nfc_readl(&regs->revision));
+	printf("[D] irq[0].en = 0x%04x, irq[0].sts = 0x%04x\n",
+	       nfc_readl(&regs->irq[0].en), nfc_readl(&regs->irq[0].sts));
+	printf("[D] DMA target phys = 0x%08lx, page = 0x%04x\n", addr, pageno);
+	printf("[+] Firing ONE DMA (stale-only clear)...\n");
 	fflush(stdout);
 
-	/*
-	 * The Denali NAND controller accumulates stale IRQ status bits
-	 * that the kernel never clears (they are outside irq[0].en).
-	 * These block DMA_DONE from ever asserting.  Clear ONLY the
-	 * stale/disabled bits so we don't steal the kernel's live
-	 * interrupts (which would hang the filesystem).
-	 */
-	unsigned int irq_en, irq_sts, stale;
+	/* === ONE DMA operation. No retries. === */
+
+	unsigned int irq_en, irq_sts, stale_only;
 	int dma_ok = 0;
 
 	irq_en = nfc_readl(&regs->irq[0].en);
 	irq_sts = nfc_readl(&regs->irq[0].sts);
-	stale = irq_sts & ~irq_en;
-	if (stale)
-		nfc_writel_flush(stale, &regs->irq[0].sts);
+	stale_only = irq_sts & ~irq_en;
+	if (stale_only)
+		nfc_writel_flush(stale_only, &regs->irq[0].sts);
 
 	nfc_writel_flush(1, &regs->dma_en);
 
@@ -109,20 +116,26 @@ int clobber(unsigned long addr, unsigned int pageno)
 
 	int polls = 0;
 	while (polls < 500000) {
-		if (nfc_readl(&regs->irq[0].sts) & IRQ_STS_DMA_DONE) {
+		irq_sts = nfc_readl(&regs->irq[0].sts);
+		if (irq_sts & IRQ_STS_DMA_DONE) {
 			dma_ok = 1;
 			break;
 		}
 		polls++;
 	}
 
+	clobber_dma_ok = dma_ok;
+	clobber_polls = polls;
+	clobber_irq = irq_sts;
+
 	nfc_writel_flush(IRQ_STS_DMA_DONE, &regs->irq[0].sts);
 	nfc_writel_flush(0, &regs->dma_en);
 
-	if (dma_ok)
-		raw_write("[+] DMA complete\n", 17);
-	else
-		raw_write("[-] DMA timeout\n", 16);
+	if (dma_ok) {
+		raw_write("[D] DMA DONE\n", 13);
+	} else {
+		raw_write("[D] DMA TIMEOUT\n", 16);
+	}
 
 	return 0;
 }

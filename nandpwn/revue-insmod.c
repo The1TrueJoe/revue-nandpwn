@@ -53,6 +53,53 @@ static void print_num(int v)
 	raw_write(buf, i);
 }
 
+static const char *errno_name(int e)
+{
+	if (e < 0) e = -e;
+	switch (e) {
+	case 1:  return "EPERM";
+	case 2:  return "ENOENT";
+	case 8:  return "ENOEXEC";
+	case 12: return "ENOMEM";
+	case 13: return "EACCES";
+	case 14: return "EFAULT";
+	case 16: return "EBUSY";
+	case 17: return "EEXIST";
+	case 22: return "EINVAL";
+	default: return 0;
+	}
+}
+
+static void dump_status(void)
+{
+	int fd = raw_syscall3(__NR_open, (int)"/proc/self/status", 0, 0);
+	if (fd < 0) return;
+	char sb[2048];
+	int total = 0, n;
+	do {
+		n = raw_syscall3(__NR_read, fd, (int)(sb + total), 2047 - total);
+		if (n > 0) total += n;
+	} while (n > 0 && total < 2047);
+	raw_syscall3(__NR_close, fd, 0, 0);
+	if (total <= 0) return;
+	sb[total] = 0;
+	int i;
+	for (i = 0; i < total; i++) {
+		int match = 0;
+		if (i + 3 < total) {
+			if (sb[i] == 'C' && sb[i+1] == 'a' && sb[i+2] == 'p') match = 1;
+			if (sb[i] == 'U' && sb[i+1] == 'i' && sb[i+2] == 'd') match = 1;
+			if (sb[i] == 'G' && sb[i+1] == 'i' && sb[i+2] == 'd') match = 1;
+		}
+		if (match) {
+			int end = i;
+			while (end < total && sb[end] != '\n') end++;
+			if (end < total) end++;
+			raw_write(&sb[i], end - i);
+		}
+	}
+}
+
 int main(int argc, char **argv)
 {
 	if (argc < 2) {
@@ -63,6 +110,9 @@ int main(int argc, char **argv)
 	char *ko_path = argv[1];
 	char *params = (argc > 2) ? argv[2] : "";
 
+	raw_write("[*] creds at exec time:\n", 24);
+	dump_status();
+
 	raw_write("[*] loading ", 12);
 	raw_write(ko_path, slen(ko_path));
 	raw_write("\n", 1);
@@ -71,6 +121,8 @@ int main(int argc, char **argv)
 	if (fd < 0) {
 		raw_write("[-] open failed: ", 17);
 		print_num(fd);
+		const char *name = errno_name(fd);
+		if (name) { raw_write(" (", 2); raw_write(name, slen(name)); raw_write(")", 1); }
 		raw_write("\n", 1);
 		return 1;
 	}
@@ -93,6 +145,8 @@ int main(int argc, char **argv)
 	} else {
 		raw_write("[-] init_module = ", 18);
 		print_num(ret);
+		const char *name = errno_name(ret);
+		if (name) { raw_write(" (", 2); raw_write(name, slen(name)); raw_write(")", 1); }
 		raw_write("\n", 1);
 	}
 

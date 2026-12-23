@@ -275,11 +275,19 @@ int main(int argc, char * argv[])
 				fake_sys(__NR_close, sfd, 0, 0);
 				if (sn > 0) {
 					sbuf[sn] = 0;
-					/* Find and print Cap lines */
+					/* Find and print Uid, Gid, Cap lines */
 					int si;
 					for (si = 0; si < sn; si++) {
-						if (sbuf[si] == 'C' && si+3 < sn &&
-						    sbuf[si+1] == 'a' && sbuf[si+2] == 'p') {
+						int match = 0;
+						if (si+3 < sn) {
+							if (sbuf[si] == 'C' && sbuf[si+1] == 'a' && sbuf[si+2] == 'p')
+								match = 1;
+							if (sbuf[si] == 'U' && sbuf[si+1] == 'i' && sbuf[si+2] == 'd')
+								match = 1;
+							if (sbuf[si] == 'G' && sbuf[si+1] == 'i' && sbuf[si+2] == 'd')
+								match = 1;
+						}
+						if (match) {
 							int end = si;
 							while (end < sn && sbuf[end] != '\n') end++;
 							if (end < sn) end++;

@@ -27,7 +27,13 @@ jobs:
         run: |
           file ramboot.ko
           readelf -h ramboot.ko | grep -E 'Class|Machine|Type'
-          readelf -S ramboot.ko | grep -E '\.gnu\.linkonce\.this_module|\.modinfo'
+          echo "--- all sections ---"
+          readelf -SW ramboot.ko
+          echo "--- stock 2.6.35 module loader requires .gnu.linkonce.this_module ---"
+          readelf -SW ramboot.ko | grep -q '\.gnu\.linkonce\.this_module' \
+            || { echo "MISSING .gnu.linkonce.this_module"; exit 1; }
+          readelf -SW ramboot.ko | grep -q '\.modinfo' \
+            || { echo "MISSING .modinfo"; exit 1; }
           # Dump the vermagic so a CI log makes the match against the target
           # kernel trivial to eyeball.
           strings ramboot.ko | grep -E '^(license|vermagic|depends)='

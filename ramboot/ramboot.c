@@ -72,6 +72,49 @@ extern void free_pages(unsigned long addr, unsigned int order);
  */
 extern int  kernel_thread(int (*fn)(void *), void *arg, unsigned long flags);
 
+/* ioremap for the UART0 beacon. On this kernel CONFIG_X86_PAE is on and
+ * resource_size_t is u64, so the first arg lands in eax:edx under
+ * -mregparm=3 and `size` goes in ecx. ioremap_nocache is the right flavour
+ * for MMIO. */
+extern void *ioremap_nocache(unsigned long long phys, unsigned long size);
+extern void  iounmap(void *addr);
+
+/*
+ * UART0 beacon. Logitech Revue CE4100 debug UART at phys 0xdffe0200,
+ * regs stride 4, 115200 8N1 already configured by stock (parent-session
+ * bench, 2026-12-24). We just poll LSR (reg 5) THRE (bit 0x20) and write
+ * THR (reg 0). All ck checkpoints call uart0_puts() alongside their
+ * printk so an AD2 on the debug pad sees them even if netconsole is
+ * dead -- which it will be after the warm jump. */
+#define UART0_PHYS   0xdffe0200ULL
+#define UART0_SIZE   0x20UL
+#define UART0_THRE   0x20U         /* LSR bit */
+static volatile u32 *ramboot_uart0 = 0;
+
+static void uart0_init(void)
+{
+	void *p = ioremap_nocache(UART0_PHYS, UART0_SIZE);
+	if (p)
+		ramboot_uart0 = (volatile u32 *)p;
+}
+
+static void uart0_putc(char c)
+{
+	int spin;
+	if (!ramboot_uart0)
+		return;
+	for (spin = 0; spin < 100000; spin++)
+		if (ramboot_uart0[5] & UART0_THRE)
+			break;
+	ramboot_uart0[0] = (u32)(u8)c;
+}
+
+static void uart0_puts(const char *s)
+{
+	while (*s)
+		uart0_putc(*s++);
+}
+
 /* Stock 2.6.35 module-param helpers for a hand-crafted __param entry. */
 extern int  param_set_int(const char *val, void *kp);
 extern int  param_get_int(char *buffer, void *kp);
@@ -503,6 +546,18 @@ __asm__(
 "	movl %cr4, %eax\n"
 "	andl $0xffffffdf, %eax\n"     /* CR4.PAE = 0 */
 "	movl %eax, %cr4\n"
+	/* BEACON 'T' -- paging is off, CS from the old kernel GDT is still
+	 * flat limit-4GB, so this direct MMIO write to UART0 THR works. */
+"	pushl %eax\n"
+"	pushl %edx\n"
+"	movl $0xdffe0214, %edx\n"     /* LSR phys */
+"20:	movzbl (%edx), %eax\n"
+"	testb $0x20, %al\n"
+"	jz 20b\n"
+"	movl $0xdffe0200, %edx\n"     /* THR phys */
+"	movb $0x54, (%edx)\n"          /* 'T' */
+"	popl %edx\n"
+"	popl %eax\n"
 "	movl 0x08(%ebx), %eax\n"      /* lgdt flat 4 GiB */
 "	lgdt (%eax)\n"
 "	movl 0x0c(%ebx), %esp\n"
@@ -519,6 +574,18 @@ __asm__(
 "	movw %ax, %gs\n"
 "	movw %ax, %ss\n"
 "	cld\n"
+	/* BEACON 'P' -- flat GDT loaded, all segment regs are our flat
+	 * 4 GiB data; paging stays off from here. */
+"	pushl %eax\n"
+"	pushl %edx\n"
+"	movl $0xdffe0214, %edx\n"
+"21:	movzbl (%edx), %eax\n"
+"	testb $0x20, %al\n"
+"	jz 21b\n"
+"	movl $0xdffe0200, %edx\n"
+"	movb $0x50, (%edx)\n"          /* 'P' */
+"	popl %edx\n"
+"	popl %eax\n"
 "	movl $0x1b, %ecx\n"           /* quiesce LAPIC if enabled (IA32_APIC_BASE) */
 "	rdmsr\n"
 "	testl $0x800, %eax\n"
@@ -556,6 +623,17 @@ __asm__(
 "	decl %ebp\n"
 "	jmp 7b\n"
 "8:\n"
+	/* BEACON 'K' -- kernel pages copied to KERNEL_DST. */
+"	pushl %eax\n"
+"	pushl %edx\n"
+"	movl $0xdffe0214, %edx\n"
+"22:	movzbl (%edx), %eax\n"
+"	testb $0x20, %al\n"
+"	jz 22b\n"
+"	movl $0xdffe0200, %edx\n"
+"	movb $0x4b, (%edx)\n"          /* 'K' */
+"	popl %edx\n"
+"	popl %eax\n"
 "	movl 0x1c(%ebx), %edx\n"      /* copy initrd pages -> i_dst */
 "	movl 0x20(%ebx), %ebp\n"
 "	movl 0x24(%ebx), %edi\n"
@@ -569,8 +647,31 @@ __asm__(
 "	decl %ebp\n"
 "	jmp 9b\n"
 "10:\n"
+	/* BEACON 'I' -- initrd pages copied to INITRD_DST (or 0 pages,
+	 * which still runs through this block). */
+"	pushl %eax\n"
+"	pushl %edx\n"
+"	movl $0xdffe0214, %edx\n"
+"23:	movzbl (%edx), %eax\n"
+"	testb $0x20, %al\n"
+"	jz 23b\n"
+"	movl $0xdffe0200, %edx\n"
+"	movb $0x49, (%edx)\n"          /* 'I' */
+"	popl %edx\n"
+"	popl %eax\n"
 "	movl 0x28(%ebx), %esi\n"      /* ESI = boot_params; EBP/EDI/EBX = 0 */
 "	movl 0x2c(%ebx), %eax\n"
+	/* BEACON 'J' -- last breath before entering 3.18's 32-bit entry. */
+"	pushl %eax\n"
+"	pushl %edx\n"
+"	movl $0xdffe0214, %edx\n"
+"24:	movzbl (%edx), %eax\n"
+"	testb $0x20, %al\n"
+"	jz 24b\n"
+"	movl $0xdffe0200, %edx\n"
+"	movb $0x4a, (%edx)\n"          /* 'J' */
+"	popl %edx\n"
+"	popl %eax\n"
 "	xorl %ebp, %ebp\n"
 "	xorl %edi, %edi\n"
 "	xorl %ebx, %ebx\n"
@@ -847,6 +948,8 @@ static int ramboot_worker(void *arg)
 	int hrd;
 	struct targs *ti;
 
+	uart0_init();
+	uart0_puts("ramboot: ck00 kthread entry\r\n");
 	printk("<1>ramboot: ck00 kthread entry, esp=%p dryrun=%d\n",
 	       __builtin_frame_address(0), ramboot_dryrun);
 	ramboot_trace("enter");
@@ -871,6 +974,7 @@ static int ramboot_worker(void *arg)
 	}
 	st = (struct stage *)sv;
 	k_memset(st, 0, sizeof(*st));
+	uart0_puts("ramboot: ck01 staging ok\r\n");
 	printk("<1>ramboot: ck01 staging ok sv=0x%08lx st_phys=0x%08x\n",
 	       sv, v2p(st));
 
@@ -893,6 +997,7 @@ static int ramboot_worker(void *arg)
 	}
 	hrd = kernel_read(f, 0LL, (char *)hdr, PAGE_SIZE);
 	filp_close(f, 0);
+	uart0_puts("ramboot: ck02 vmlinuz hdr\r\n");
 	printk("<1>ramboot: ck02 vmlinuz hdr read=%d\n", hrd);
 	if (hrd < 1024 || hdr[0x202] != 'H' || hdr[0x203] != 'd' ||
 	    hdr[0x204] != 'r' || hdr[0x205] != 'S') {
@@ -933,6 +1038,7 @@ static int ramboot_worker(void *arg)
 		printk("<3>ramboot: kernel payload read failed\n");
 		return -5;
 	}
+	uart0_puts("ramboot: ck03 kernel loaded\r\n");
 	printk("<1>ramboot: ck03 kernel %u B (%u pages)\n", k_bytes, k_cnt);
 	ramboot_trace("kernel_read");
 
@@ -940,8 +1046,10 @@ static int ramboot_worker(void *arg)
 			  &i_cnt, &i_bytes)) {
 		i_cnt = 0;
 		i_bytes = 0;
+		uart0_puts("ramboot: ck04 no initrd\r\n");
 		printk("<1>ramboot: ck04 no initrd\n");
 	} else {
+		uart0_puts("ramboot: ck04 initrd loaded\r\n");
 		printk("<1>ramboot: ck04 initrd %u B (%u pages)\n", i_bytes, i_cnt);
 	}
 	free_rejects();
@@ -1005,8 +1113,10 @@ static int ramboot_worker(void *arg)
 	}
 
 	ramboot_trace("boot_params_set");
+	uart0_puts("ramboot: ck05 boot_params built\r\n");
 	printk("<1>ramboot: ck05 boot_params built, loading e820\n");
 	e820_n = (u32)load_e820(st, scratch);
+	uart0_puts("ramboot: ck06 e820 loaded\r\n");
 	printk("<1>ramboot: ck06 e820=%u subarch=%u cmdline='%s'\n",
 	       e820_n, sub, st->cmdline);
 	free_pages((unsigned long)scratch, 0);
@@ -1053,6 +1163,7 @@ static int ramboot_worker(void *arg)
 	ti->entry         = KERNEL_DST;
 	ti->tramp_phys    = v2p(st->tramp);
 
+	uart0_puts("ramboot: ck07 trampoline ready\r\n");
 	printk("<1>ramboot: ck07 stage=0x%08x tramp=0x%08x entry=0x%08x initrd=0x%08x\n",
 	       v2p(st), ti->tramp_phys, KERNEL_DST, INITRD_DST);
 	ramboot_trace("trampoline_ready");
@@ -1182,7 +1293,9 @@ static int ramboot_worker(void *arg)
 		}
 	}
 
+	uart0_puts("ramboot: ck08 NX cleared, entering trampoline\r\n");
 	printk("<1>ramboot: ck08 NX cleared on trampoline, about to JUMP\n");
+	uart0_puts("ramboot: JUMPING (T is the first in-tramp beacon)\r\n");
 	printk("<1>ramboot: JUMPING\n");
 	ramboot_trace("jumping");
 	__asm__ __volatile__(

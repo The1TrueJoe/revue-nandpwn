@@ -35,10 +35,113 @@ extern int  printk(const char *fmt, ...);
 extern int  snprintf(char *buf, unsigned long size, const char *fmt, ...);
 extern void *filp_open(const char *name, int flags, int mode);
 extern int  filp_close(void *filp, void *id);
-extern int  kernel_read(void *file, unsigned long off, char *buf, unsigned long n);
+/* kernel_read's second arg is loff_t (64-bit signed). Under -mregparm=3
+ * that 64-bit value lands in edx:ecx (low:high), pushing `addr` and `count`
+ * to the stack. Declaring it as `unsigned long` caused the kernel to see
+ * offset = ((buf as u32) << 32) | off and rw_verify_area returned -EINVAL
+ * on every call (bench 2026-12-24: "bad bzImage magic (rd=-22)"). */
+extern int  kernel_read(void *file, long long offset, char *buf, unsigned long n);
 extern int  vfs_write(void *file, const char *buf, unsigned long count, long long *pos);
 extern unsigned long __get_free_pages(unsigned int gfp, unsigned int order);
 extern void free_pages(unsigned long addr, unsigned int order);
+
+/*
+ * kernel_thread spawns a fresh kernel task with its own clean 4 KiB stack
+ * page and a freshly-allocated thread_info (addr_limit inherited from the
+ * caller, which under nandpwn is already KERNEL_DS -- exactly what we want
+ * for filp_open on kernel .rodata paths and vfs_write on kernel buffers).
+ *
+ * Why this is the fix: nandpwn's DMA clobber writes ~2 KiB of 0xFF starting
+ * at thread_info[24] of the caller's own thread, which corrupts
+ *   addr_limit, restart_block, sysenter_return, previous_esp,
+ *   and the bottom ~2 KiB of the current task's kernel stack.
+ * sys_init_module -> load_module -> do_one_initcall -> our init_module runs
+ * on that same corrupted stack. VFS operations inside init_module (e.g.
+ * filp_open -> do_filp_open -> path_openat -> yaffs2 create) can drive the
+ * stack pointer into the 0xFF bottom half, and anything that then reads
+ * back a saved frame it did not itself push (for example, an interrupt
+ * handler saving/restoring previous_esp on the 4 KiB-stack IRQ switch path)
+ * reads 0xFF and faults.
+ *
+ * The fix: move all heavy lifting into a kernel_thread. kernel_thread
+ * returns in the caller (parent) immediately with a child PID, and the
+ * child runs on a *freshly allocated* thread_info + kernel-stack page,
+ * untouched by the DMA. init_module itself does nothing stack-heavy -- it
+ * just calls kernel_thread and returns 0 -- so the deep VFS path only ever
+ * runs on the new clean stack.
+ */
+extern int  kernel_thread(int (*fn)(void *), void *arg, unsigned long flags);
+
+/* ioremap for the UART0 beacon. On this kernel CONFIG_X86_PAE is on and
+ * resource_size_t is u64, so the first arg lands in eax:edx under
+ * -mregparm=3 and `size` goes in ecx. ioremap_nocache is the right flavour
+ * for MMIO. */
+extern void *ioremap_nocache(unsigned long long phys, unsigned long size);
+extern void  iounmap(void *addr);
+
+/*
+ * UART0 beacon. Logitech Revue CE4100 debug UART at phys 0xdffe0200,
+ * regs stride 4, 115200 8N1 already configured by stock (parent-session
+ * bench, 2026-12-24). We just poll LSR (reg 5) THRE (bit 0x20) and write
+ * THR (reg 0). All ck checkpoints call uart0_puts() alongside their
+ * printk so an AD2 on the debug pad sees them even if netconsole is
+ * dead -- which it will be after the warm jump. */
+#define UART0_PHYS   0xdffe0200ULL
+#define UART0_SIZE   0x20UL
+#define UART0_THRE   0x20U         /* LSR bit */
+static volatile u32 *ramboot_uart0 = 0;
+
+static void uart0_init(void)
+{
+	void *p = ioremap_nocache(UART0_PHYS, UART0_SIZE);
+	if (p)
+		ramboot_uart0 = (volatile u32 *)p;
+}
+
+static void uart0_putc(char c)
+{
+	int spin;
+	if (!ramboot_uart0)
+		return;
+	for (spin = 0; spin < 100000; spin++)
+		if (ramboot_uart0[5] & UART0_THRE)
+			break;
+	ramboot_uart0[0] = (u32)(u8)c;
+}
+
+static void uart0_puts(const char *s)
+{
+	while (*s)
+		uart0_putc(*s++);
+}
+
+/* Stock 2.6.35 module-param helpers for a hand-crafted __param entry. */
+extern int  param_set_int(const char *val, void *kp);
+extern int  param_get_int(char *buffer, void *kp);
+
+/* 2.6.35 i386 struct kernel_param layout (20 bytes):
+ *   +0  const char *name
+ *   +4  u16 perm
+ *   +6  u16 pad
+ *   +8  int (*set)(const char *, void *)
+ *  +12  int (*get)(char *, void *)
+ *  +16  void *arg                 -- param_set_int reads this
+ * The real struct uses `struct kernel_param *` in the function pointers;
+ * our hand-rolled `void *` is wire-compatible because only kp->arg is
+ * dereferenced by param_set_int/param_get_int. */
+struct __attribute__((aligned(4))) ramboot_param {
+	const char *name;
+	u16 perm;
+	u16 _pad;
+	int (*set)(const char *, void *);
+	int (*get)(char *, void *);
+	void *arg;
+};
+
+/* linux/sched.h clone flags, replicated locally for the freestanding build. */
+#define CLONE_FS       0x00000200
+#define CLONE_FILES    0x00000400
+#define CLONE_SIGHAND  0x00000800
 
 #define PAGE_OFFSET  0x80000000UL          /* Revue stock kernel: 2G/2G split */
 #define PAGE_SIZE    4096UL
@@ -90,12 +193,58 @@ static int k_write(void *f, const char *buf, unsigned long n, long long *pos)
 }
 
 /*
+ * trace=1 module param. Default 0: ramboot_trace(), write_prejump_dump(),
+ * and the dryrun sentinel check all become no-ops, so a stock -m insmod
+ * does ZERO filp_open against /data/local/tmp between kthread entry and
+ * the warm jump. Any NAND I/O there is fatal post-DMA (the NAND controller
+ * state is undefined), so default off.
+ *
+ * To turn trace+dump back on for a debug run:
+ *     revue-insmod ramboot.ko trace=1 kernel=... initrd=...
+ * The trace file still uses O_APPEND (no O_SYNC) and the dump O_TRUNC
+ * (no O_SYNC): fewer forced NAND transactions, same observable file.
+ */
+static int ramboot_trace_enabled = 0;
+static const char __param_str_trace[] = "trace";
+__attribute__((section("__param"), used, aligned(4)))
+static const struct ramboot_param __param_trace = {
+	.name = __param_str_trace,
+	.perm = 0644,
+	.set  = (int (*)(const char *, void *))param_set_int,
+	.get  = (int (*)(char *, void *))param_get_int,
+	.arg  = &ramboot_trace_enabled,
+};
+
+/*
+ * dryrun=1: do the full staging (vmlinuz / initrd / cmdline / e820 /
+ * subarch / dtb reads, page allocs, boot_params build, trampoline
+ * setup), printk a KERN_ALERT summary of everything we'd hand to the
+ * target kernel, then free and return WITHOUT jumping. No /data writes
+ * on this path -- same hazard as the trace file.
+ *
+ * Load with:   revue-insmod ramboot.ko dryrun=1
+ * Read result: dmesg (grep "^<1>ramboot:" or "^ramboot:")
+ */
+static int ramboot_dryrun = 0;
+static const char __param_str_dryrun[] = "dryrun";
+__attribute__((section("__param"), used, aligned(4)))
+static const struct ramboot_param __param_dryrun = {
+	.name = __param_str_dryrun,
+	.perm = 0644,
+	.set  = (int (*)(const char *, void *))param_set_int,
+	.get  = (int (*)(char *, void *))param_get_int,
+	.arg  = &ramboot_dryrun,
+};
+
+/*
  * Append-one-line heartbeat trace. Each milestone in init_module writes a
  * single line ("stage=<name>\n") to /data/local/tmp/ramboot_trace.log so a
  * post-mortem on a silent target tells us how far init_module got. O_APPEND
  * lets the stock kernel do the position bookkeeping; every call is
  * open+write+close, which is slow but robust: a crash mid-trace still
  * leaves a valid prefix on disk. Failures are deliberately silent.
+ *
+ * No-op unless trace=1 was passed to insmod.
  */
 static void ramboot_trace(const char *stage)
 {
@@ -103,6 +252,9 @@ static void ramboot_trace(const char *stage)
 	long long pos = 0;
 	char buf[96];
 	int n, i;
+
+	if (!ramboot_trace_enabled)
+		return;
 
 	f = filp_open("/data/local/tmp/ramboot_trace.log",
 		      O_WRONLY | O_CREAT | O_APPEND, 0644);
@@ -135,7 +287,17 @@ static void ramboot_trace(const char *stage)
 #define STAGE_ORDER  5                     /* 128 KiB contiguous staging */
 #define MAX_K_PAGES  4096                  /* <= 16 MiB kernel bzImage source */
 #define MAX_I_PAGES  4096                  /* <= 16 MiB initrd source */
-#define MAX_REJECTS  16384
+/*
+ * The kernel/initrd destination windows sum to 128 MiB (two 64-MiB holes).
+ * On a box where the allocator's hot free pool overlaps those windows,
+ * every "clean" page we need forces us to park a colliding page in
+ * rejects[] for the duration of the stage; freeing it back would let the
+ * allocator hand us the SAME physical page again. 65536 slots = 256 MiB
+ * of parked collisions, which covers the whole combined window twice
+ * and leaves headroom for fragmentation. The 4.14 probe bzImage
+ * (init_size ~15.3 MiB) hit the old 16384 cap head-on.
+ */
+#define MAX_REJECTS  65536
 #define MAX_E820     48
 #define MAX_DTB      32768
 
@@ -197,22 +359,41 @@ struct __attribute__((packed)) targs {
 
 static u32 rejects[MAX_REJECTS];
 static u32 reject_n;
+static u32 alloc_tries;                   /* total __get_free_pages(order=0) calls */
+static u32 alloc_recycled;                /* collided pages we had to free back
+                                           * because rejects[] was full */
 
 static unsigned long alloc_clean(void)
 {
-	int t;
-	for (t = 0; t < 4096; t++) {
+	/*
+	 * No per-call cap. Keep asking the allocator until it tells us it's
+	 * out of memory. Collided pages are parked in rejects[] until the
+	 * jump; once rejects[] is full we have to give colliding pages back
+	 * (and the allocator may re-hand us the same page), which tracks
+	 * via alloc_recycled so the failure diag says WHY we gave up.
+	 */
+	for (;;) {
 		unsigned long v = __get_free_pages(GFP_KERNEL, 0);
+		alloc_tries++;
 		if (!v)
 			return 0;
 		if (!collides(v2p((void *)v), PAGE_SIZE))
 			return v;
-		if (reject_n < MAX_REJECTS)
+		if (reject_n < MAX_REJECTS) {
 			rejects[reject_n++] = (u32)v;
-		else
+		} else {
 			free_pages(v, 0);
+			alloc_recycled++;
+			/*
+			 * If we've burned through more recycles than there
+			 * are pages in the collision window (2 * 64 MiB /
+			 * 4 KiB = 32768), the allocator is handing us only
+			 * window pages and the pool won't drain -- bail out.
+			 */
+			if (alloc_recycled > 65536)
+				return 0;
+		}
 	}
-	return 0;
 }
 
 static void free_rejects(void)
@@ -297,7 +478,7 @@ static int load_e820(struct stage *st, char *scratch)
 		f = filp_open("/proc/iomem", O_RDONLY, 0);
 	}
 	if (!IS_ERR(f)) {
-		rd = kernel_read(f, 0, scratch, PAGE_SIZE - 1);
+		rd = kernel_read(f, 0LL, scratch, PAGE_SIZE - 1);
 		filp_close(f, 0);
 		if (rd > 0) {
 			const char *p = scratch;
@@ -394,6 +575,18 @@ __asm__(
 "	movl %cr4, %eax\n"
 "	andl $0xffffffdf, %eax\n"     /* CR4.PAE = 0 */
 "	movl %eax, %cr4\n"
+	/* BEACON 'T' -- paging is off, CS from the old kernel GDT is still
+	 * flat limit-4GB, so this direct MMIO write to UART0 THR works. */
+"	pushl %eax\n"
+"	pushl %edx\n"
+"	movl $0xdffe0214, %edx\n"     /* LSR phys */
+"20:	movzbl (%edx), %eax\n"
+"	testb $0x20, %al\n"
+"	jz 20b\n"
+"	movl $0xdffe0200, %edx\n"     /* THR phys */
+"	movb $0x54, (%edx)\n"          /* 'T' */
+"	popl %edx\n"
+"	popl %eax\n"
 "	movl 0x08(%ebx), %eax\n"      /* lgdt flat 4 GiB */
 "	lgdt (%eax)\n"
 "	movl 0x0c(%ebx), %esp\n"
@@ -410,6 +603,18 @@ __asm__(
 "	movw %ax, %gs\n"
 "	movw %ax, %ss\n"
 "	cld\n"
+	/* BEACON 'P' -- flat GDT loaded, all segment regs are our flat
+	 * 4 GiB data; paging stays off from here. */
+"	pushl %eax\n"
+"	pushl %edx\n"
+"	movl $0xdffe0214, %edx\n"
+"21:	movzbl (%edx), %eax\n"
+"	testb $0x20, %al\n"
+"	jz 21b\n"
+"	movl $0xdffe0200, %edx\n"
+"	movb $0x50, (%edx)\n"          /* 'P' */
+"	popl %edx\n"
+"	popl %eax\n"
 "	movl $0x1b, %ecx\n"           /* quiesce LAPIC if enabled (IA32_APIC_BASE) */
 "	rdmsr\n"
 "	testl $0x800, %eax\n"
@@ -447,6 +652,17 @@ __asm__(
 "	decl %ebp\n"
 "	jmp 7b\n"
 "8:\n"
+	/* BEACON 'K' -- kernel pages copied to KERNEL_DST. */
+"	pushl %eax\n"
+"	pushl %edx\n"
+"	movl $0xdffe0214, %edx\n"
+"22:	movzbl (%edx), %eax\n"
+"	testb $0x20, %al\n"
+"	jz 22b\n"
+"	movl $0xdffe0200, %edx\n"
+"	movb $0x4b, (%edx)\n"          /* 'K' */
+"	popl %edx\n"
+"	popl %eax\n"
 "	movl 0x1c(%ebx), %edx\n"      /* copy initrd pages -> i_dst */
 "	movl 0x20(%ebx), %ebp\n"
 "	movl 0x24(%ebx), %edi\n"
@@ -460,8 +676,31 @@ __asm__(
 "	decl %ebp\n"
 "	jmp 9b\n"
 "10:\n"
+	/* BEACON 'I' -- initrd pages copied to INITRD_DST (or 0 pages,
+	 * which still runs through this block). */
+"	pushl %eax\n"
+"	pushl %edx\n"
+"	movl $0xdffe0214, %edx\n"
+"23:	movzbl (%edx), %eax\n"
+"	testb $0x20, %al\n"
+"	jz 23b\n"
+"	movl $0xdffe0200, %edx\n"
+"	movb $0x49, (%edx)\n"          /* 'I' */
+"	popl %edx\n"
+"	popl %eax\n"
 "	movl 0x28(%ebx), %esi\n"      /* ESI = boot_params; EBP/EDI/EBX = 0 */
 "	movl 0x2c(%ebx), %eax\n"
+	/* BEACON 'J' -- last breath before entering 3.18's 32-bit entry. */
+"	pushl %eax\n"
+"	pushl %edx\n"
+"	movl $0xdffe0214, %edx\n"
+"24:	movzbl (%edx), %eax\n"
+"	testb $0x20, %al\n"
+"	jz 24b\n"
+"	movl $0xdffe0200, %edx\n"
+"	movb $0x4a, (%edx)\n"          /* 'J' */
+"	popl %edx\n"
+"	popl %eax\n"
 "	xorl %ebp, %ebp\n"
 "	xorl %edi, %edi\n"
 "	xorl %ebx, %ebx\n"
@@ -488,6 +727,10 @@ static int write_prejump_dump(struct stage *st, u32 e820_n)
 	int hrd;
 	u32 hdr_end;
 
+	/* No-op unless trace=1 (same gate as ramboot_trace). */
+	if (!ramboot_trace_enabled)
+		return 0;
+
 	f = filp_open("/data/local/tmp/ramboot_dump.log",
 		      O_WRONLY | O_CREAT | O_TRUNC, 0644);
 	if (IS_ERR(f))
@@ -504,7 +747,7 @@ static int write_prejump_dump(struct stage *st, u32 e820_n)
 	hrd = 0;
 	vf = filp_open("/data/local/tmp/ramboot/vmlinuz", O_RDONLY, 0);
 	if (!IS_ERR(vf)) {
-		hrd = kernel_read(vf, 0, (char *)hdr, 512);
+		hrd = kernel_read(vf, 0LL, (char *)hdr, 512);
 		filp_close(vf, 0);
 	}
 	hdr_end = (hrd >= 0x202) ? (0x202U + hdr[0x201]) : 0x1f1U;
@@ -601,7 +844,7 @@ static int read_to_pages(const char *path, u32 skip, u32 *pages, u32 maxp,
 			 u32 *count, u32 *bytes)
 {
 	void *f = filp_open(path, O_RDONLY, 0);
-	unsigned long off = skip;
+	long long off = skip;                /* loff_t, matches kernel_read */
 	u32 c = 0, tot = 0;
 
 	if (IS_ERR(f))
@@ -610,6 +853,13 @@ static int read_to_pages(const char *path, u32 skip, u32 *pages, u32 maxp,
 		unsigned long pg = alloc_clean();
 		int rd;
 		if (!pg) {
+			char buf[160];
+			snprintf(buf, sizeof(buf),
+				 "ramboot: alloc_clean OOM path=%s read_pages=%u/%u reject_n=%u tries=%u recycled=%u\r\n",
+				 path, c, maxp, reject_n, alloc_tries, alloc_recycled);
+			uart0_puts(buf);
+			printk("<3>ramboot: alloc_clean OOM path=%s read_pages=%u/%u reject_n=%u tries=%u recycled=%u\n",
+			       path, c, maxp, reject_n, alloc_tries, alloc_recycled);
 			filp_close(f, 0);
 			return -12;
 		}
@@ -620,7 +870,7 @@ static int read_to_pages(const char *path, u32 skip, u32 *pages, u32 maxp,
 			break;
 		}
 		pages[c++] = v2p((void *)pg);
-		off += (unsigned long)rd;
+		off += (long long)rd;
 		tot += (u32)rd;
 		if (rd < (int)PAGE_SIZE)
 			break;
@@ -638,7 +888,7 @@ static u32 read_u32_file(const char *path, u32 dflt)
 	int rd;
 	if (IS_ERR(f))
 		return dflt;
-	rd = kernel_read(f, 0, b, sizeof(b) - 1);
+	rd = kernel_read(f, 0LL, b, sizeof(b) - 1);
 	filp_close(f, 0);
 	if (rd > 0 && b[0] >= '0' && b[0] <= '9')
 		return (u32)(b[0] - '0');
@@ -647,54 +897,82 @@ static u32 read_u32_file(const char *path, u32 dflt)
 
 #ifdef RAMBOOT_TRACE_ONLY
 /*
- * Trace-only debug build. init_module does exactly one thing: open
- * /data/local/tmp/ramboot_trace.log O_WRONLY|O_CREAT|O_TRUNC|O_SYNC, write
- * "enter\n" through the same k_write() / addr_limit path the full build
- * uses, close, and return -1 so the module unloads cleanly without the
- * kexec jump ever being reached. Purpose: isolate "does the on-disk trace
- * mechanism itself work?" from "does the full ramboot init get far enough
- * to call it?". If this build produces a file with "enter\n" after a
- * power cycle, the mechanism is sound and any missing trace in the full
- * build is a lifetime / preemption issue, not a broken write path.
+ * Trace-only debug build. All the VFS work (filp_open / vfs_write /
+ * filp_close) runs in a kernel_thread, so it uses a freshly allocated
+ * kernel-stack page -- NOT the nandpwn-corrupted one the module-loader
+ * call chain is running on. init_module itself just spawns the worker
+ * and returns success.
  *
  * O_SYNC (0x1000 on 2.6.35 i386) forces vfs_write to flush the data to
- * the backing filesystem before it returns, so even if the module's
- * caller tears things down right after we return, the data is already on
- * disk.
+ * the backing filesystem before the worker exits, so by the time the
+ * worker's final printk hits dmesg the trace file is already on disk.
+ *
+ * init_module returns 0 (module stays resident) because returning -1
+ * would tear down the module's .text immediately, and the kthread's
+ * instruction pointer is in that .text -- unloading mid-flight would
+ * crash the kernel on the very next scheduler tick. Harmless: rmmod
+ * ramboot_trace_only once the trace file is captured.
  */
-int init_module(void)
+static int ramboot_trace_worker(void *arg)
 {
 	void *f;
 	long long pos = 0;
 	static const char msg[] = "enter\n";
 	int r;
 
-	printk("<6>ramboot-trace-only: start\n");
+	printk("<6>ramboot-trace-only kthread: start, esp=%p\n",
+	       __builtin_frame_address(0));
 
+	/* O_SYNC (0x1000) dropped: forcing NAND flushes between every write
+	 * destabilises the box post-DMA. The trace-only build's final printk
+	 * already tells us the worker reached the write. */
 	f = filp_open("/data/local/tmp/ramboot_trace.log",
-		      O_WRONLY | O_CREAT | O_TRUNC | 0x1000, 0644);
+		      O_WRONLY | O_CREAT | O_TRUNC, 0644);
 	if (IS_ERR(f)) {
-		printk("<3>ramboot-trace-only: filp_open err=%ld\n",
+		printk("<3>ramboot-trace-only kthread: filp_open err=%ld\n",
 		       -(long)(unsigned long)f);
-		return -2;
+		return 0;
 	}
 
 	r = k_write(f, msg, sizeof(msg) - 1, &pos);
-	printk("<6>ramboot-trace-only: k_write=%d pos=%lld\n",
+	printk("<6>ramboot-trace-only kthread: k_write=%d pos=%lld\n",
 	       r, (long long)pos);
 
 	filp_close(f, 0);
-	printk("<6>ramboot-trace-only: done, returning -1\n");
+	printk("<6>ramboot-trace-only kthread: done\n");
+	return 0;
+}
 
-	/* Returning non-zero makes the stock loader unload this module cleanly. */
-	return -1;
+int init_module(void)
+{
+	int pid;
+
+	printk("<6>ramboot-trace-only: insmod ok, spawning worker kthread\n");
+	pid = kernel_thread(ramboot_trace_worker, 0,
+			    CLONE_FS | CLONE_FILES | CLONE_SIGHAND);
+	printk("<6>ramboot-trace-only: kernel_thread = %d\n", pid);
+	if (pid < 0)
+		return pid;
+	return 0;
 }
 
 void cleanup_module(void) { }
 
 #else /* !RAMBOOT_TRACE_ONLY -- full warm-jump build */
 
-int init_module(void)
+/*
+ * The full warm-jump worker. Runs in a kernel_thread spawned by
+ * init_module so every deep VFS call and every page-alloc executes on a
+ * fresh kernel-stack page, not the nandpwn-corrupted one the module
+ * loader's call chain is running on. See the kernel_thread comment at
+ * the top of this file for why.
+ *
+ * The worker never returns via its normal exit path: on success it
+ * executes the kexec-style trampoline which replaces the kernel entirely.
+ * On any failure we fall through to `return err;` which calls do_exit --
+ * the module stays resident so a later rmmod can tear it down cleanly.
+ */
+static int ramboot_worker(void *arg)
 {
 	struct stage *st = 0;
 	unsigned long sv = 0;
@@ -706,13 +984,27 @@ int init_module(void)
 	int hrd;
 	struct targs *ti;
 
-	printk("<6>ramboot: Revue CE4100 warm-jump starting\n");
+	uart0_init();
+	uart0_puts("ramboot: ck00 kthread entry\r\n");
+	printk("<1>ramboot: ck00 kthread entry, esp=%p dryrun=%d\n",
+	       __builtin_frame_address(0), ramboot_dryrun);
 	ramboot_trace("enter");
 
-	/* contiguous, collision-free staging (128 KiB) */
+	/*
+	 * Contiguous, collision-free staging (128 KiB). Order-5 allocs are
+	 * best-effort; on a fragmented kernel pool we may need many tries
+	 * before one lands outside the kernel/initrd windows. Burn thousands
+	 * if needed. We also keep each colliding block parked (not freed
+	 * back) so the allocator can't re-hand us the same chunk right
+	 * away; a scratch rejects pool, freed on success or failure. The
+	 * park array is static (.bss) because kthread stacks are 4 KiB
+	 * (CONFIG_4KSTACKS).
+	 */
 	{
+		static unsigned long stage_park[2048];
+		int parked = 0;
 		int t;
-		for (t = 0; t < 128; t++) {
+		for (t = 0; t < 2048; t++) {
 			unsigned long v = __get_free_pages(GFP_KERNEL, STAGE_ORDER);
 			if (!v)
 				break;
@@ -720,15 +1012,29 @@ int init_module(void)
 				sv = v;
 				break;
 			}
-			free_pages(v, STAGE_ORDER);
+			stage_park[parked++] = v;
 		}
-	}
-	if (!sv) {
-		printk("<3>ramboot: no 128 KiB staging block\n");
-		return -12;
+		{
+			int i;
+			for (i = 0; i < parked; i++)
+				free_pages(stage_park[i], STAGE_ORDER);
+		}
+		if (!sv) {
+			char buf[128];
+			snprintf(buf, sizeof(buf),
+				 "ramboot: no 128 KiB staging block tries=%d parked=%d\r\n",
+				 t, parked);
+			uart0_puts(buf);
+			printk("<3>ramboot: no 128 KiB staging block tries=%d parked=%d\n",
+			       t, parked);
+			return -12;
+		}
 	}
 	st = (struct stage *)sv;
 	k_memset(st, 0, sizeof(*st));
+	uart0_puts("ramboot: ck01 staging ok\r\n");
+	printk("<1>ramboot: ck01 staging ok sv=0x%08lx st_phys=0x%08x\n",
+	       sv, v2p(st));
 
 	/* 4 KiB scratch page for header + e820 parsing (freed before the jump) */
 	scratch = (char *)__get_free_pages(GFP_KERNEL, 0);
@@ -747,11 +1053,13 @@ int init_module(void)
 		free_pages(sv, STAGE_ORDER);
 		return -2;
 	}
-	hrd = kernel_read(f, 0, (char *)hdr, PAGE_SIZE);
+	hrd = kernel_read(f, 0LL, (char *)hdr, PAGE_SIZE);
 	filp_close(f, 0);
+	uart0_puts("ramboot: ck02 vmlinuz hdr\r\n");
+	printk("<1>ramboot: ck02 vmlinuz hdr read=%d\n", hrd);
 	if (hrd < 1024 || hdr[0x202] != 'H' || hdr[0x203] != 'd' ||
 	    hdr[0x204] != 'r' || hdr[0x205] != 'S') {
-		printk("<3>ramboot: bad bzImage magic (rd=%d)\n", hrd);
+		printk("<1>ramboot: bad bzImage magic (rd=%d)\n", hrd);
 		free_pages((unsigned long)scratch, 0);
 		free_pages(sv, STAGE_ORDER);
 		return -22;
@@ -780,24 +1088,37 @@ int init_module(void)
 		       (unsigned long long)*(u64 *)(hdr + 0x258));
 	}
 
-	if (read_to_pages("/data/local/tmp/ramboot/vmlinuz", poff, st->k_pages, MAX_K_PAGES,
-			  &k_cnt, &k_bytes)) {
-		free_rejects();
-		free_pages((unsigned long)scratch, 0);
-		free_pages(sv, STAGE_ORDER);
-		printk("<3>ramboot: kernel payload read failed\n");
-		return -5;
+	{
+		int rtp = read_to_pages("/data/local/tmp/ramboot/vmlinuz", poff,
+					st->k_pages, MAX_K_PAGES,
+					&k_cnt, &k_bytes);
+		if (rtp) {
+			char ebuf[160];
+			snprintf(ebuf, sizeof(ebuf),
+				 "ramboot: kernel payload read failed rtp=%d read_pages=%u read_bytes=%u reject_n=%u tries=%u recycled=%u\r\n",
+				 rtp, k_cnt, k_bytes, reject_n, alloc_tries, alloc_recycled);
+			uart0_puts(ebuf);
+			printk("<3>ramboot: kernel payload read failed rtp=%d read_pages=%u read_bytes=%u reject_n=%u tries=%u recycled=%u\n",
+			       rtp, k_cnt, k_bytes, reject_n, alloc_tries, alloc_recycled);
+			free_rejects();
+			free_pages((unsigned long)scratch, 0);
+			free_pages(sv, STAGE_ORDER);
+			return -5;
+		}
 	}
-	printk("<6>ramboot: kernel %u B (%u pages)\n", k_bytes, k_cnt);
+	uart0_puts("ramboot: ck03 kernel loaded\r\n");
+	printk("<1>ramboot: ck03 kernel %u B (%u pages)\n", k_bytes, k_cnt);
 	ramboot_trace("kernel_read");
 
 	if (read_to_pages("/data/local/tmp/ramboot/initrd", 0, st->i_pages, MAX_I_PAGES,
 			  &i_cnt, &i_bytes)) {
 		i_cnt = 0;
 		i_bytes = 0;
-		printk("<4>ramboot: no initrd\n");
+		uart0_puts("ramboot: ck04 no initrd\r\n");
+		printk("<1>ramboot: ck04 no initrd\n");
 	} else {
-		printk("<6>ramboot: initrd %u B (%u pages)\n", i_bytes, i_cnt);
+		uart0_puts("ramboot: ck04 initrd loaded\r\n");
+		printk("<1>ramboot: ck04 initrd %u B (%u pages)\n", i_bytes, i_cnt);
 	}
 	free_rejects();
 	ramboot_trace("initrd_read");
@@ -806,7 +1127,7 @@ int init_module(void)
 	k_memcpy(st->cmdline, "console=ttyS0,115200 no_timer_check nokaslr reboot=k", 53);
 	f = filp_open("/data/local/tmp/ramboot/cmdline", O_RDONLY, 0);
 	if (!IS_ERR(f)) {
-		int rd = kernel_read(f, 0, st->cmdline, sizeof(st->cmdline) - 1);
+		int rd = kernel_read(f, 0LL, st->cmdline, sizeof(st->cmdline) - 1);
 		filp_close(f, 0);
 		if (rd > 0) {
 			st->cmdline[rd] = 0;
@@ -848,7 +1169,7 @@ int init_module(void)
 	/* optional device tree (SETUP_DTB = 2) */
 	f = filp_open("/data/local/tmp/ramboot/ce4100.dtb", O_RDONLY, 0);
 	if (!IS_ERR(f)) {
-		int drd = kernel_read(f, 0, (char *)st->dtb, MAX_DTB);
+		int drd = kernel_read(f, 0LL, (char *)st->dtb, MAX_DTB);
 		filp_close(f, 0);
 		if (drd > 64) {
 			st->dtb_hdr.next = 0;
@@ -860,8 +1181,11 @@ int init_module(void)
 	}
 
 	ramboot_trace("boot_params_set");
+	uart0_puts("ramboot: ck05 boot_params built\r\n");
+	printk("<1>ramboot: ck05 boot_params built, loading e820\n");
 	e820_n = (u32)load_e820(st, scratch);
-	printk("<6>ramboot: e820=%u subarch=%u cmdline='%s'\n",
+	uart0_puts("ramboot: ck06 e820 loaded\r\n");
+	printk("<1>ramboot: ck06 e820=%u subarch=%u cmdline='%s'\n",
 	       e820_n, sub, st->cmdline);
 	free_pages((unsigned long)scratch, 0);
 	ramboot_trace("e820_loaded");
@@ -907,7 +1231,8 @@ int init_module(void)
 	ti->entry         = KERNEL_DST;
 	ti->tramp_phys    = v2p(st->tramp);
 
-	printk("<6>ramboot: stage=0x%08x tramp=0x%08x entry=0x%08x initrd=0x%08x\n",
+	uart0_puts("ramboot: ck07 trampoline ready\r\n");
+	printk("<1>ramboot: ck07 stage=0x%08x tramp=0x%08x entry=0x%08x initrd=0x%08x\n",
 	       v2p(st), ti->tramp_phys, KERNEL_DST, INITRD_DST);
 	ramboot_trace("trampoline_ready");
 
@@ -970,17 +1295,49 @@ int init_module(void)
 		}
 	}
 
-	/* dry run: validate everything, free, return cleanly (no jump) */
-	f = filp_open("/data/local/tmp/ramboot/dryrun", O_RDONLY, 0);
-	if (!IS_ERR(f)) {
-		filp_close(f, 0);
+	/* Dry run via module param. No /data I/O on this path.
+	 * Prints a concentrated KERN_ALERT (<1>) summary of everything
+	 * we would hand the target kernel, frees the staged pages, and
+	 * returns without jumping. */
+	if (ramboot_dryrun) {
+		u8 *bp = st->boot_params;
+		printk("<1>ramboot: ======= DRYRUN SUMMARY =======\n");
+		printk("<1>ramboot: dry kernel=%u B pages=%u -> KERNEL_DST=0x%08x\n",
+		       k_bytes, k_cnt, KERNEL_DST);
+		printk("<1>ramboot: dry initrd=%u B pages=%u -> INITRD_DST=0x%08x%s\n",
+		       i_bytes, i_cnt, INITRD_DST,
+		       i_bytes ? "" : " (none)");
+		printk("<1>ramboot: dry cmdline='%s'\n", st->cmdline);
+		printk("<1>ramboot: dry bp proto=0x%04x setup_hdr=%u init_size=%u "
+		       "pref=0x%llx\n",
+		       (hrd >= 0x208) ? *(u16 *)(hdr + 0x206) : 0U,
+		       (hrd >= 0x202) ? (0x202U + hdr[0x201] - 0x1f1U) : 0U,
+		       *(u32 *)(bp + 0x260),
+		       (unsigned long long)*(u64 *)(hdr + 0x258));
+		printk("<1>ramboot: dry bp tol=0x%02x lf=0x%02x c32=0x%08x "
+		       "entry=0x%08x rd=0x%08x rdsz=0x%08x\n",
+		       bp[0x210], bp[0x211],
+		       *(u32 *)(bp + 0x214), KERNEL_DST,
+		       *(u32 *)(bp + 0x218), *(u32 *)(bp + 0x21c));
+		printk("<1>ramboot: dry bp cl=0x%08x sub=%u boot_flag=0x%04x "
+		       "hdr=0x%08x ver=0x%04x\n",
+		       *(u32 *)(bp + 0x228), *(u32 *)(bp + 0x23c),
+		       *(u16 *)(bp + 0x1fe), *(u32 *)(bp + 0x202),
+		       *(u16 *)(bp + 0x206));
+		printk("<1>ramboot: dry bp e820_n=%u setup_data=0x%llx "
+		       "heap_end=0x%04x vid_mode=0x%04x\n",
+		       (unsigned)bp[0x1e8],
+		       (unsigned long long)*(u64 *)(bp + 0x250),
+		       *(u16 *)(bp + 0x224), *(u16 *)(bp + 0x1fa));
+		printk("<1>ramboot: dry stage=0x%08x tramp=0x%08x\n",
+		       v2p(st), v2p(st->tramp));
+		printk("<1>ramboot: ===== DRYRUN END (no jump) =====\n");
 		for (j = 0; j < k_cnt; j++)
 			free_pages(st->k_pages[j] + PAGE_OFFSET, 0);
 		for (j = 0; j < i_cnt; j++)
 			free_pages(st->i_pages[j] + PAGE_OFFSET, 0);
 		free_pages(sv, STAGE_ORDER);
-		printk("<6>ramboot: DRYRUN ok, returning to stock OS\n");
-		return -11;
+		return 0;
 	}
 
 	/* clear NX on the trampoline's PAE PDE/PTE so we can execute it */
@@ -1004,12 +1361,35 @@ int init_module(void)
 		}
 	}
 
-	printk("<6>ramboot: JUMPING\n");
+	uart0_puts("ramboot: ck08 NX cleared, entering trampoline\r\n");
+	printk("<1>ramboot: ck08 NX cleared on trampoline, about to JUMP\n");
+	uart0_puts("ramboot: JUMPING (T is the first in-tramp beacon)\r\n");
+	printk("<1>ramboot: JUMPING\n");
 	ramboot_trace("jumping");
 	__asm__ __volatile__(
 		"jmp *%%eax\n"
 		: : "b"(v2p(ti)), "D"(ti), "a"(st->tramp)
 		: "memory");
+	return 0;
+}
+
+int init_module(void)
+{
+	int pid;
+
+	printk("<6>ramboot: insmod ok, spawning worker kthread\n");
+	pid = kernel_thread(ramboot_worker, 0,
+			    CLONE_FS | CLONE_FILES | CLONE_SIGHAND);
+	printk("<6>ramboot: kernel_thread = %d\n", pid);
+	if (pid < 0)
+		return pid;
+	/*
+	 * Return 0 so the module stays resident while the worker runs on a
+	 * clean stack. On success the worker kexecs to a new kernel and the
+	 * old module context is thrown away wholesale -- cleanup_module is
+	 * never reached. On failure the worker returns via do_exit and the
+	 * stale module can be torn down with rmmod ramboot.
+	 */
 	return 0;
 }
 

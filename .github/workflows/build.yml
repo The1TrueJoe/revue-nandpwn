@@ -22,6 +22,23 @@ jobs:
         working-directory: ramboot
         run: make -B
 
+      - name: Add zeroed .signature section (stock Revue loader also requires it)
+        working-directory: ramboot
+        run: |
+          # Stock signed modules in /system/lib/modules (e.g. hst_ccmp.ko)
+          # carry a 512-byte PROGBITS .signature section. load_module on
+          # 2.6.35 Google TV returns -EINVAL before even reaching rsa_verify
+          # if that section is missing. Attach a zeroed one so the ELF has
+          # the right shape; the signature itself is validated by rsa_verify,
+          # which the loader has patched out in RAM (xor eax,eax; ret).
+          dd if=/dev/zero of=/tmp/signature.bin bs=1 count=512 status=none
+          for ko in ramboot.ko ramboot_trace_only.ko; do
+            objcopy --add-section .signature=/tmp/signature.bin \
+                    --set-section-flags .signature=readonly \
+                    "$ko"
+          done
+          rm -f /tmp/signature.bin
+
       - name: Confirm ELF class / arch / sections (both artifacts)
         working-directory: ramboot
         run: |
@@ -36,6 +53,12 @@ jobs:
               || { echo "MISSING .gnu.linkonce.this_module in $ko"; exit 1; }
             readelf -SW "$ko" | grep -q '\.modinfo' \
               || { echo "MISSING .modinfo in $ko"; exit 1; }
+            echo "--- stock Revue loader also requires .signature (512 B) ---"
+            readelf -SW "$ko" | awk '/\.signature/ { print; found=1 } END { exit !found }' \
+              || { echo "MISSING .signature in $ko"; exit 1; }
+            sig_sz=$(readelf -SW "$ko" | awk '/\.signature/ { print strtonum("0x"$6) }')
+            test "$sig_sz" = "512" \
+              || { echo ".signature size $sig_sz != 512 in $ko"; exit 1; }
             strings "$ko" | grep -E '^(license|vermagic|depends)='
           done
 

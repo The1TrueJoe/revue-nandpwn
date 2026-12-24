@@ -287,7 +287,17 @@ static void ramboot_trace(const char *stage)
 #define STAGE_ORDER  5                     /* 128 KiB contiguous staging */
 #define MAX_K_PAGES  4096                  /* <= 16 MiB kernel bzImage source */
 #define MAX_I_PAGES  4096                  /* <= 16 MiB initrd source */
-#define MAX_REJECTS  16384
+/*
+ * The kernel/initrd destination windows sum to 128 MiB (two 64-MiB holes).
+ * On a box where the allocator's hot free pool overlaps those windows,
+ * every "clean" page we need forces us to park a colliding page in
+ * rejects[] for the duration of the stage; freeing it back would let the
+ * allocator hand us the SAME physical page again. 65536 slots = 256 MiB
+ * of parked collisions, which covers the whole combined window twice
+ * and leaves headroom for fragmentation. The 4.14 probe bzImage
+ * (init_size ~15.3 MiB) hit the old 16384 cap head-on.
+ */
+#define MAX_REJECTS  65536
 #define MAX_E820     48
 #define MAX_DTB      32768
 
@@ -349,22 +359,41 @@ struct __attribute__((packed)) targs {
 
 static u32 rejects[MAX_REJECTS];
 static u32 reject_n;
+static u32 alloc_tries;                   /* total __get_free_pages(order=0) calls */
+static u32 alloc_recycled;                /* collided pages we had to free back
+                                           * because rejects[] was full */
 
 static unsigned long alloc_clean(void)
 {
-	int t;
-	for (t = 0; t < 4096; t++) {
+	/*
+	 * No per-call cap. Keep asking the allocator until it tells us it's
+	 * out of memory. Collided pages are parked in rejects[] until the
+	 * jump; once rejects[] is full we have to give colliding pages back
+	 * (and the allocator may re-hand us the same page), which tracks
+	 * via alloc_recycled so the failure diag says WHY we gave up.
+	 */
+	for (;;) {
 		unsigned long v = __get_free_pages(GFP_KERNEL, 0);
+		alloc_tries++;
 		if (!v)
 			return 0;
 		if (!collides(v2p((void *)v), PAGE_SIZE))
 			return v;
-		if (reject_n < MAX_REJECTS)
+		if (reject_n < MAX_REJECTS) {
 			rejects[reject_n++] = (u32)v;
-		else
+		} else {
 			free_pages(v, 0);
+			alloc_recycled++;
+			/*
+			 * If we've burned through more recycles than there
+			 * are pages in the collision window (2 * 64 MiB /
+			 * 4 KiB = 32768), the allocator is handing us only
+			 * window pages and the pool won't drain -- bail out.
+			 */
+			if (alloc_recycled > 65536)
+				return 0;
+		}
 	}
-	return 0;
 }
 
 static void free_rejects(void)
@@ -824,6 +853,13 @@ static int read_to_pages(const char *path, u32 skip, u32 *pages, u32 maxp,
 		unsigned long pg = alloc_clean();
 		int rd;
 		if (!pg) {
+			char buf[160];
+			snprintf(buf, sizeof(buf),
+				 "ramboot: alloc_clean OOM path=%s read_pages=%u/%u reject_n=%u tries=%u recycled=%u\r\n",
+				 path, c, maxp, reject_n, alloc_tries, alloc_recycled);
+			uart0_puts(buf);
+			printk("<3>ramboot: alloc_clean OOM path=%s read_pages=%u/%u reject_n=%u tries=%u recycled=%u\n",
+			       path, c, maxp, reject_n, alloc_tries, alloc_recycled);
 			filp_close(f, 0);
 			return -12;
 		}
@@ -954,10 +990,21 @@ static int ramboot_worker(void *arg)
 	       __builtin_frame_address(0), ramboot_dryrun);
 	ramboot_trace("enter");
 
-	/* contiguous, collision-free staging (128 KiB) */
+	/*
+	 * Contiguous, collision-free staging (128 KiB). Order-5 allocs are
+	 * best-effort; on a fragmented kernel pool we may need many tries
+	 * before one lands outside the kernel/initrd windows. Burn thousands
+	 * if needed. We also keep each colliding block parked (not freed
+	 * back) so the allocator can't re-hand us the same chunk right
+	 * away; a scratch rejects pool, freed on success or failure. The
+	 * park array is static (.bss) because kthread stacks are 4 KiB
+	 * (CONFIG_4KSTACKS).
+	 */
 	{
+		static unsigned long stage_park[2048];
+		int parked = 0;
 		int t;
-		for (t = 0; t < 128; t++) {
+		for (t = 0; t < 2048; t++) {
 			unsigned long v = __get_free_pages(GFP_KERNEL, STAGE_ORDER);
 			if (!v)
 				break;
@@ -965,12 +1012,23 @@ static int ramboot_worker(void *arg)
 				sv = v;
 				break;
 			}
-			free_pages(v, STAGE_ORDER);
+			stage_park[parked++] = v;
 		}
-	}
-	if (!sv) {
-		printk("<3>ramboot: no 128 KiB staging block\n");
-		return -12;
+		{
+			int i;
+			for (i = 0; i < parked; i++)
+				free_pages(stage_park[i], STAGE_ORDER);
+		}
+		if (!sv) {
+			char buf[128];
+			snprintf(buf, sizeof(buf),
+				 "ramboot: no 128 KiB staging block tries=%d parked=%d\r\n",
+				 t, parked);
+			uart0_puts(buf);
+			printk("<3>ramboot: no 128 KiB staging block tries=%d parked=%d\n",
+			       t, parked);
+			return -12;
+		}
 	}
 	st = (struct stage *)sv;
 	k_memset(st, 0, sizeof(*st));
@@ -1030,13 +1088,23 @@ static int ramboot_worker(void *arg)
 		       (unsigned long long)*(u64 *)(hdr + 0x258));
 	}
 
-	if (read_to_pages("/data/local/tmp/ramboot/vmlinuz", poff, st->k_pages, MAX_K_PAGES,
-			  &k_cnt, &k_bytes)) {
-		free_rejects();
-		free_pages((unsigned long)scratch, 0);
-		free_pages(sv, STAGE_ORDER);
-		printk("<3>ramboot: kernel payload read failed\n");
-		return -5;
+	{
+		int rtp = read_to_pages("/data/local/tmp/ramboot/vmlinuz", poff,
+					st->k_pages, MAX_K_PAGES,
+					&k_cnt, &k_bytes);
+		if (rtp) {
+			char ebuf[160];
+			snprintf(ebuf, sizeof(ebuf),
+				 "ramboot: kernel payload read failed rtp=%d read_pages=%u read_bytes=%u reject_n=%u tries=%u recycled=%u\r\n",
+				 rtp, k_cnt, k_bytes, reject_n, alloc_tries, alloc_recycled);
+			uart0_puts(ebuf);
+			printk("<3>ramboot: kernel payload read failed rtp=%d read_pages=%u read_bytes=%u reject_n=%u tries=%u recycled=%u\n",
+			       rtp, k_cnt, k_bytes, reject_n, alloc_tries, alloc_recycled);
+			free_rejects();
+			free_pages((unsigned long)scratch, 0);
+			free_pages(sv, STAGE_ORDER);
+			return -5;
+		}
 	}
 	uart0_puts("ramboot: ck03 kernel loaded\r\n");
 	printk("<1>ramboot: ck03 kernel %u B (%u pages)\n", k_bytes, k_cnt);

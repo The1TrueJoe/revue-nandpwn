@@ -47,17 +47,27 @@ extern void free_pages(unsigned long addr, unsigned int order);
 #define O_WRONLY     1
 #define O_CREAT      0x40
 #define O_TRUNC      0x200
+#define O_APPEND     0x400
 #define IS_ERR(p)    ((unsigned long)(p) >= (unsigned long)-4095L)
 
 /*
  * Kernel-mode file-write primitive. vfs_write() expects a __user buffer, so
  * we flip the current task's addr_limit to KERNEL_DS (same mechanism
- * kernel_read uses internally) and restore it afterwards. addr_limit lives
- * at offset 24 in struct thread_info on 2.6.35 i386 (same offset the
- * nandpwn exploit clobbers), and current_thread_info is esp aligned to
- * THREAD_SIZE (8 KiB on this kernel).
+ * kernel_read uses internally) and restore it afterwards.
+ *
+ * On the Revue's 2.6.35 i386 kernel CONFIG_4KSTACKS=y, so THREAD_SIZE=4096
+ * and thread_info sits at the 4 KiB-aligned base of the current thread's
+ * stack. addr_limit lives at offset 24 in struct thread_info (same offset
+ * the nandpwn exploit targets and the location the kstack leak math in
+ * nandpwn/kstack.c assumes, via `test % 4096`).
+ *
+ * An 8 KiB mask here would silently select the wrong 4 KiB page half the
+ * time -- "addr_limit" would land in random kernel memory 24 bytes past a
+ * stale 8 KiB boundary, the thread's actual addr_limit would stay whatever
+ * nandpwn left it, and vfs_write would reject every kernel-space buffer
+ * with EFAULT. That is why earlier dump attempts left no file at all.
  */
-#define THREAD_SIZE      8192UL
+#define THREAD_SIZE      4096UL
 #define ADDR_LIMIT_OFF   24U
 #define KERNEL_DS_SEG    0xFFFFFFFFUL
 
@@ -77,6 +87,38 @@ static int k_write(void *f, const char *buf, unsigned long n, long long *pos)
 	r = vfs_write(f, buf, n, pos);
 	*al = saved;
 	return r;
+}
+
+/*
+ * Append-one-line heartbeat trace. Each milestone in init_module writes a
+ * single line ("stage=<name>\n") to /data/local/tmp/ramboot_trace.log so a
+ * post-mortem on a silent target tells us how far init_module got. O_APPEND
+ * lets the stock kernel do the position bookkeeping; every call is
+ * open+write+close, which is slow but robust: a crash mid-trace still
+ * leaves a valid prefix on disk. Failures are deliberately silent.
+ */
+static void ramboot_trace(const char *stage)
+{
+	void *f;
+	long long pos = 0;
+	char buf[96];
+	int n, i;
+
+	f = filp_open("/data/local/tmp/ramboot_trace.log",
+		      O_WRONLY | O_CREAT | O_APPEND, 0644);
+	if (IS_ERR(f))
+		return;
+
+	/* Hand-rolled "stage=<stage>\n" so we don't depend on snprintf. */
+	n = 0;
+	buf[n++] = 's'; buf[n++] = 't'; buf[n++] = 'a'; buf[n++] = 'g';
+	buf[n++] = 'e'; buf[n++] = '=';
+	for (i = 0; stage[i] && n < (int)sizeof(buf) - 2; i++)
+		buf[n++] = stage[i];
+	buf[n++] = '\n';
+
+	k_write(f, buf, n, &pos);
+	filp_close(f, 0);
 }
 
 /*
@@ -616,6 +658,7 @@ int init_module(void)
 	struct targs *ti;
 
 	printk("<6>ramboot: Revue CE4100 warm-jump starting\n");
+	ramboot_trace("enter");
 
 	/* contiguous, collision-free staging (128 KiB) */
 	{
@@ -697,6 +740,7 @@ int init_module(void)
 		return -5;
 	}
 	printk("<6>ramboot: kernel %u B (%u pages)\n", k_bytes, k_cnt);
+	ramboot_trace("kernel_read");
 
 	if (read_to_pages("/data/local/tmp/ramboot/initrd", 0, st->i_pages, MAX_I_PAGES,
 			  &i_cnt, &i_bytes)) {
@@ -707,6 +751,7 @@ int init_module(void)
 		printk("<6>ramboot: initrd %u B (%u pages)\n", i_bytes, i_cnt);
 	}
 	free_rejects();
+	ramboot_trace("initrd_read");
 
 	/* cmdline */
 	k_memcpy(st->cmdline, "console=ttyS0,115200 no_timer_check nokaslr reboot=k", 53);
@@ -765,10 +810,12 @@ int init_module(void)
 		}
 	}
 
+	ramboot_trace("boot_params_set");
 	e820_n = (u32)load_e820(st, scratch);
 	printk("<6>ramboot: e820=%u subarch=%u cmdline='%s'\n",
 	       e820_n, sub, st->cmdline);
 	free_pages((unsigned long)scratch, 0);
+	ramboot_trace("e820_loaded");
 
 	/* dual-mapped PAE tables: identity va 0-1G + kernel va 0x80000000->pa 0-1G */
 	for (j = 0; j < 512; j++)
@@ -813,6 +860,7 @@ int init_module(void)
 
 	printk("<6>ramboot: stage=0x%08x tramp=0x%08x entry=0x%08x initrd=0x%08x\n",
 	       v2p(st), ti->tramp_phys, KERNEL_DST, INITRD_DST);
+	ramboot_trace("trampoline_ready");
 
 	/*
 	 * Final boot_params dump: last line we print before leaving the stock
@@ -841,6 +889,7 @@ int init_module(void)
 	 * (file open, alloc, write) are logged and ignored -- the jump must
 	 * not depend on dump success.
 	 */
+	ramboot_trace("before_dump");
 	{
 		int dr = write_prejump_dump(st, e820_n);
 		if (dr)
@@ -848,6 +897,7 @@ int init_module(void)
 		else
 			printk("<6>ramboot: dump -> /data/local/tmp/ramboot_dump.log\n");
 	}
+	ramboot_trace("after_dump");
 
 	/*
 	 * Sanity-check that the target kernel's decompression window fits in the
@@ -906,6 +956,7 @@ int init_module(void)
 	}
 
 	printk("<6>ramboot: JUMPING\n");
+	ramboot_trace("jumping");
 	__asm__ __volatile__(
 		"jmp *%%eax\n"
 		: : "b"(v2p(ti)), "D"(ti), "a"(st->tramp)

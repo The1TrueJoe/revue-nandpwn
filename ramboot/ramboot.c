@@ -645,6 +645,55 @@ static u32 read_u32_file(const char *path, u32 dflt)
 	return dflt;
 }
 
+#ifdef RAMBOOT_TRACE_ONLY
+/*
+ * Trace-only debug build. init_module does exactly one thing: open
+ * /data/local/tmp/ramboot_trace.log O_WRONLY|O_CREAT|O_TRUNC|O_SYNC, write
+ * "enter\n" through the same k_write() / addr_limit path the full build
+ * uses, close, and return -1 so the module unloads cleanly without the
+ * kexec jump ever being reached. Purpose: isolate "does the on-disk trace
+ * mechanism itself work?" from "does the full ramboot init get far enough
+ * to call it?". If this build produces a file with "enter\n" after a
+ * power cycle, the mechanism is sound and any missing trace in the full
+ * build is a lifetime / preemption issue, not a broken write path.
+ *
+ * O_SYNC (0x1000 on 2.6.35 i386) forces vfs_write to flush the data to
+ * the backing filesystem before it returns, so even if the module's
+ * caller tears things down right after we return, the data is already on
+ * disk.
+ */
+int init_module(void)
+{
+	void *f;
+	long long pos = 0;
+	static const char msg[] = "enter\n";
+	int r;
+
+	printk("<6>ramboot-trace-only: start\n");
+
+	f = filp_open("/data/local/tmp/ramboot_trace.log",
+		      O_WRONLY | O_CREAT | O_TRUNC | 0x1000, 0644);
+	if (IS_ERR(f)) {
+		printk("<3>ramboot-trace-only: filp_open err=%ld\n",
+		       -(long)(unsigned long)f);
+		return -2;
+	}
+
+	r = k_write(f, msg, sizeof(msg) - 1, &pos);
+	printk("<6>ramboot-trace-only: k_write=%d pos=%lld\n",
+	       r, (long long)pos);
+
+	filp_close(f, 0);
+	printk("<6>ramboot-trace-only: done, returning -1\n");
+
+	/* Returning non-zero makes the stock loader unload this module cleanly. */
+	return -1;
+}
+
+void cleanup_module(void) { }
+
+#else /* !RAMBOOT_TRACE_ONLY -- full warm-jump build */
+
 int init_module(void)
 {
 	struct stage *st = 0;
@@ -965,6 +1014,8 @@ int init_module(void)
 }
 
 void cleanup_module(void) { }
+
+#endif /* RAMBOOT_TRACE_ONLY */
 
 /* Exact stock 2.6.35.14 SMP struct module: size 0x13c, name 0x0c, init 0xbc, exit 0x12c. */
 struct __attribute__((aligned(4))) revue_module {

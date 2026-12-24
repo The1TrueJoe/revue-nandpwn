@@ -30,19 +30,33 @@ CFLAGS_COMMON = -m32 \
                 -Wno-unused-parameter \
                 -std=gnu99
 
-all: ramboot.ko
+all: ramboot.ko ramboot_trace_only.ko
 
 ramboot.o: ramboot.c
 	$(CC) $(CFLAGS_COMMON) \
 	    -DRAMBOOT_VERMAGIC='"$(RAMBOOT_VERMAGIC) "' \
 	    -c ramboot.c -o ramboot.o
 
+# Trace-only diagnostic build: init_module writes one line to
+# /data/local/tmp/ramboot_trace.log via the same k_write / addr_limit path
+# the full build uses, then returns -1 so the module unloads before any
+# kexec jump. Lets us isolate "is the on-disk trace mechanism working?"
+# from "does the full init get far enough to call it?".
+ramboot_trace_only.o: ramboot.c
+	$(CC) $(CFLAGS_COMMON) \
+	    -DRAMBOOT_VERMAGIC='"$(RAMBOOT_VERMAGIC) "' \
+	    -DRAMBOOT_TRACE_ONLY \
+	    -c ramboot.c -o ramboot_trace_only.o
+
 # The stock Revue module loader accepts a plain relocatable .o as a .ko so
 # long as it carries the magic sections ramboot.c builds by hand.
 ramboot.ko: ramboot.o
 	cp ramboot.o ramboot.ko
 
+ramboot_trace_only.ko: ramboot_trace_only.o
+	cp ramboot_trace_only.o ramboot_trace_only.ko
+
 clean:
-	rm -f ramboot.o ramboot.ko
+	rm -f ramboot.o ramboot.ko ramboot_trace_only.o ramboot_trace_only.ko
 
 .PHONY: all clean

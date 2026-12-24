@@ -18,37 +18,42 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y gcc-multilib
 
-      - name: Build ramboot.ko
+      - name: Build ramboot.ko and ramboot_trace_only.ko
         working-directory: ramboot
         run: make -B
 
-      - name: Confirm ELF class / arch / sections
+      - name: Confirm ELF class / arch / sections (both artifacts)
         working-directory: ramboot
         run: |
-          file ramboot.ko
-          readelf -h ramboot.ko | grep -E 'Class|Machine|Type'
-          echo "--- all sections ---"
-          readelf -SW ramboot.ko
-          echo "--- stock 2.6.35 module loader requires .gnu.linkonce.this_module ---"
-          readelf -SW ramboot.ko | grep -q '\.gnu\.linkonce\.this_module' \
-            || { echo "MISSING .gnu.linkonce.this_module"; exit 1; }
-          readelf -SW ramboot.ko | grep -q '\.modinfo' \
-            || { echo "MISSING .modinfo"; exit 1; }
-          # Dump the vermagic so a CI log makes the match against the target
-          # kernel trivial to eyeball.
-          strings ramboot.ko | grep -E '^(license|vermagic|depends)='
+          for ko in ramboot.ko ramboot_trace_only.ko; do
+            echo "=== $ko ==="
+            file "$ko"
+            readelf -h "$ko" | grep -E 'Class|Machine|Type'
+            echo "--- all sections ---"
+            readelf -SW "$ko"
+            echo "--- stock 2.6.35 module loader requires .gnu.linkonce.this_module ---"
+            readelf -SW "$ko" | grep -q '\.gnu\.linkonce\.this_module' \
+              || { echo "MISSING .gnu.linkonce.this_module in $ko"; exit 1; }
+            readelf -SW "$ko" | grep -q '\.modinfo' \
+              || { echo "MISSING .modinfo in $ko"; exit 1; }
+            strings "$ko" | grep -E '^(license|vermagic|depends)='
+          done
 
       - name: Size check (sanity vs. the known-good stock build)
         working-directory: ramboot
         run: |
-          sz=$(stat -c%s ramboot.ko)
-          echo "ramboot.ko: $sz B"
-          # The hand-crafted module is small; a build that balloons past
-          # 128 KiB almost certainly means an unintended dependency slipped
-          # in. The stock build is ~31.9 KiB.
-          test "$sz" -lt 131072
+          for ko in ramboot.ko ramboot_trace_only.ko; do
+            sz=$(stat -c%s "$ko")
+            echo "$ko: $sz B"
+            # The hand-crafted module is small; a build that balloons past
+            # 128 KiB almost certainly means an unintended dependency slipped
+            # in. The stock build is ~31.9 KiB.
+            test "$sz" -lt 131072
+          done
 
       - uses: actions/upload-artifact@v4
         with:
           name: ramboot
-          path: ramboot/ramboot.ko
+          path: |
+            ramboot/ramboot.ko
+            ramboot/ramboot_trace_only.ko

@@ -1,0 +1,67 @@
+name: build
+
+on:
+  push:
+    branches: ["**"]
+  pull_request:
+    branches: ["**"]
+
+jobs:
+  ramboot:
+    name: ramboot.ko (x86_32 freestanding)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install gcc-multilib
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y gcc-multilib
+
+      - name: Build ramboot.ko
+        working-directory: ramboot
+        run: make -B
+
+      - name: Confirm ELF class / arch / sections
+        working-directory: ramboot
+        run: |
+          file ramboot.ko
+          readelf -h ramboot.ko | grep -E 'Class|Machine|Type'
+          readelf -S ramboot.ko | grep -E '\.gnu\.linkonce\.this_module|\.modinfo'
+          # Dump the vermagic so a CI log makes the match against the target
+          # kernel trivial to eyeball.
+          strings ramboot.ko | grep -E '^(license|vermagic|depends)='
+
+      - name: Size check (sanity vs. the known-good stock build)
+        working-directory: ramboot
+        run: |
+          sz=$(stat -c%s ramboot.ko)
+          echo "ramboot.ko: $sz B"
+          # The hand-crafted module is small; a build that balloons past
+          # 128 KiB almost certainly means an unintended dependency slipped
+          # in. The stock build is ~31.9 KiB.
+          test "$sz" -lt 131072
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ramboot
+          path: ramboot/ramboot.ko
+
+  codesign-blockwrite:
+    name: codesign + blockwrite (-m32 only)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install gcc-multilib
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y gcc-multilib
+
+      - name: Build codesign
+        working-directory: codesign
+        run: make -B
+
+      - name: Build blockwrite
+        working-directory: blockwrite
+        run: make -B

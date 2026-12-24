@@ -1,0 +1,47 @@
+name: build
+
+on:
+  push:
+    branches: ["**"]
+  pull_request:
+    branches: ["**"]
+
+jobs:
+  nandpwn:
+    name: nandpwn (x86-linux-musl, static)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: mlugg/setup-zig@v2
+        with:
+          version: 0.13.0
+
+      - name: Build
+        working-directory: nandpwn
+        run: make -B
+
+      - name: Verify ELF class / arch / static
+        working-directory: nandpwn
+        run: |
+          set -e
+          for bin in nandpwn scan-test revue-insmod; do
+            echo "=== $bin ==="
+            file "$bin"
+            ls -l "$bin"
+            readelf -h "$bin" | grep -E 'Class|Machine|Type'
+            file "$bin" | grep -q 'statically linked' || {
+              echo "NOT statically linked: $bin"; exit 1;
+            }
+            file "$bin" | grep -q 'Intel 80386' || {
+              echo "NOT i386: $bin"; exit 1;
+            }
+          done
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: nandpwn
+          path: |
+            nandpwn/nandpwn
+            nandpwn/scan-test
+            nandpwn/revue-insmod

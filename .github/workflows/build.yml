@@ -33,7 +33,7 @@ jobs:
             file "$bin" | grep -q 'statically linked' || {
               echo "NOT statically linked: $bin"; exit 1;
             }
-            file "$bin" | grep -q 'Intel 80386' || {
+            file "$bin" | grep -qE 'Intel (80386|i386)' || {
               echo "NOT i386: $bin"; exit 1;
             }
           done

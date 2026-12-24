@@ -19,7 +19,7 @@ jobs:
 
       - name: Build
         working-directory: nandpwn
-        run: make -B
+        run: make -B CC="zig cc -target x86-linux-musl"
 
       - name: Verify ELF class / arch / static
         working-directory: nandpwn

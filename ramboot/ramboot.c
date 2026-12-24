@@ -35,7 +35,12 @@ extern int  printk(const char *fmt, ...);
 extern int  snprintf(char *buf, unsigned long size, const char *fmt, ...);
 extern void *filp_open(const char *name, int flags, int mode);
 extern int  filp_close(void *filp, void *id);
-extern int  kernel_read(void *file, unsigned long off, char *buf, unsigned long n);
+/* kernel_read's second arg is loff_t (64-bit signed). Under -mregparm=3
+ * that 64-bit value lands in edx:ecx (low:high), pushing `addr` and `count`
+ * to the stack. Declaring it as `unsigned long` caused the kernel to see
+ * offset = ((buf as u32) << 32) | off and rw_verify_area returned -EINVAL
+ * on every call (bench 2026-12-24: "bad bzImage magic (rd=-22)"). */
+extern int  kernel_read(void *file, long long offset, char *buf, unsigned long n);
 extern int  vfs_write(void *file, const char *buf, unsigned long count, long long *pos);
 extern unsigned long __get_free_pages(unsigned int gfp, unsigned int order);
 extern void free_pages(unsigned long addr, unsigned int order);
@@ -401,7 +406,7 @@ static int load_e820(struct stage *st, char *scratch)
 		f = filp_open("/proc/iomem", O_RDONLY, 0);
 	}
 	if (!IS_ERR(f)) {
-		rd = kernel_read(f, 0, scratch, PAGE_SIZE - 1);
+		rd = kernel_read(f, 0LL, scratch, PAGE_SIZE - 1);
 		filp_close(f, 0);
 		if (rd > 0) {
 			const char *p = scratch;
@@ -612,7 +617,7 @@ static int write_prejump_dump(struct stage *st, u32 e820_n)
 	hrd = 0;
 	vf = filp_open("/data/local/tmp/ramboot/vmlinuz", O_RDONLY, 0);
 	if (!IS_ERR(vf)) {
-		hrd = kernel_read(vf, 0, (char *)hdr, 512);
+		hrd = kernel_read(vf, 0LL, (char *)hdr, 512);
 		filp_close(vf, 0);
 	}
 	hdr_end = (hrd >= 0x202) ? (0x202U + hdr[0x201]) : 0x1f1U;
@@ -709,7 +714,7 @@ static int read_to_pages(const char *path, u32 skip, u32 *pages, u32 maxp,
 			 u32 *count, u32 *bytes)
 {
 	void *f = filp_open(path, O_RDONLY, 0);
-	unsigned long off = skip;
+	long long off = skip;                /* loff_t, matches kernel_read */
 	u32 c = 0, tot = 0;
 
 	if (IS_ERR(f))
@@ -728,7 +733,7 @@ static int read_to_pages(const char *path, u32 skip, u32 *pages, u32 maxp,
 			break;
 		}
 		pages[c++] = v2p((void *)pg);
-		off += (unsigned long)rd;
+		off += (long long)rd;
 		tot += (u32)rd;
 		if (rd < (int)PAGE_SIZE)
 			break;
@@ -746,7 +751,7 @@ static u32 read_u32_file(const char *path, u32 dflt)
 	int rd;
 	if (IS_ERR(f))
 		return dflt;
-	rd = kernel_read(f, 0, b, sizeof(b) - 1);
+	rd = kernel_read(f, 0LL, b, sizeof(b) - 1);
 	filp_close(f, 0);
 	if (rd > 0 && b[0] >= '0' && b[0] <= '9')
 		return (u32)(b[0] - '0');
@@ -886,7 +891,7 @@ static int ramboot_worker(void *arg)
 		free_pages(sv, STAGE_ORDER);
 		return -2;
 	}
-	hrd = kernel_read(f, 0, (char *)hdr, PAGE_SIZE);
+	hrd = kernel_read(f, 0LL, (char *)hdr, PAGE_SIZE);
 	filp_close(f, 0);
 	printk("<1>ramboot: ck02 vmlinuz hdr read=%d\n", hrd);
 	if (hrd < 1024 || hdr[0x202] != 'H' || hdr[0x203] != 'd' ||
@@ -946,7 +951,7 @@ static int ramboot_worker(void *arg)
 	k_memcpy(st->cmdline, "console=ttyS0,115200 no_timer_check nokaslr reboot=k", 53);
 	f = filp_open("/data/local/tmp/ramboot/cmdline", O_RDONLY, 0);
 	if (!IS_ERR(f)) {
-		int rd = kernel_read(f, 0, st->cmdline, sizeof(st->cmdline) - 1);
+		int rd = kernel_read(f, 0LL, st->cmdline, sizeof(st->cmdline) - 1);
 		filp_close(f, 0);
 		if (rd > 0) {
 			st->cmdline[rd] = 0;
@@ -988,7 +993,7 @@ static int ramboot_worker(void *arg)
 	/* optional device tree (SETUP_DTB = 2) */
 	f = filp_open("/data/local/tmp/ramboot/ce4100.dtb", O_RDONLY, 0);
 	if (!IS_ERR(f)) {
-		int drd = kernel_read(f, 0, (char *)st->dtb, MAX_DTB);
+		int drd = kernel_read(f, 0LL, (char *)st->dtb, MAX_DTB);
 		filp_close(f, 0);
 		if (drd > 64) {
 			st->dtb_hdr.next = 0;

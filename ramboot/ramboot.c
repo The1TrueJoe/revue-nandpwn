@@ -67,6 +67,29 @@ extern void free_pages(unsigned long addr, unsigned int order);
  */
 extern int  kernel_thread(int (*fn)(void *), void *arg, unsigned long flags);
 
+/* Stock 2.6.35 module-param helpers for a hand-crafted __param entry. */
+extern int  param_set_int(const char *val, void *kp);
+extern int  param_get_int(char *buffer, void *kp);
+
+/* 2.6.35 i386 struct kernel_param layout (20 bytes):
+ *   +0  const char *name
+ *   +4  u16 perm
+ *   +6  u16 pad
+ *   +8  int (*set)(const char *, void *)
+ *  +12  int (*get)(char *, void *)
+ *  +16  void *arg                 -- param_set_int reads this
+ * The real struct uses `struct kernel_param *` in the function pointers;
+ * our hand-rolled `void *` is wire-compatible because only kp->arg is
+ * dereferenced by param_set_int/param_get_int. */
+struct __attribute__((aligned(4))) ramboot_param {
+	const char *name;
+	u16 perm;
+	u16 _pad;
+	int (*set)(const char *, void *);
+	int (*get)(char *, void *);
+	void *arg;
+};
+
 /* linux/sched.h clone flags, replicated locally for the freestanding build. */
 #define CLONE_FS       0x00000200
 #define CLONE_FILES    0x00000400
@@ -122,12 +145,37 @@ static int k_write(void *f, const char *buf, unsigned long n, long long *pos)
 }
 
 /*
+ * trace=1 module param. Default 0: ramboot_trace(), write_prejump_dump(),
+ * and the dryrun sentinel check all become no-ops, so a stock -m insmod
+ * does ZERO filp_open against /data/local/tmp between kthread entry and
+ * the warm jump. Any NAND I/O there is fatal post-DMA (the NAND controller
+ * state is undefined), so default off.
+ *
+ * To turn trace+dump back on for a debug run:
+ *     revue-insmod ramboot.ko trace=1 kernel=... initrd=...
+ * The trace file still uses O_APPEND (no O_SYNC) and the dump O_TRUNC
+ * (no O_SYNC): fewer forced NAND transactions, same observable file.
+ */
+static int ramboot_trace_enabled = 0;
+static const char __param_str_trace[] = "trace";
+__attribute__((section("__param"), used, aligned(4)))
+static const struct ramboot_param __param_trace = {
+	.name = __param_str_trace,
+	.perm = 0644,
+	.set  = (int (*)(const char *, void *))param_set_int,
+	.get  = (int (*)(char *, void *))param_get_int,
+	.arg  = &ramboot_trace_enabled,
+};
+
+/*
  * Append-one-line heartbeat trace. Each milestone in init_module writes a
  * single line ("stage=<name>\n") to /data/local/tmp/ramboot_trace.log so a
  * post-mortem on a silent target tells us how far init_module got. O_APPEND
  * lets the stock kernel do the position bookkeeping; every call is
  * open+write+close, which is slow but robust: a crash mid-trace still
  * leaves a valid prefix on disk. Failures are deliberately silent.
+ *
+ * No-op unless trace=1 was passed to insmod.
  */
 static void ramboot_trace(const char *stage)
 {
@@ -135,6 +183,9 @@ static void ramboot_trace(const char *stage)
 	long long pos = 0;
 	char buf[96];
 	int n, i;
+
+	if (!ramboot_trace_enabled)
+		return;
 
 	f = filp_open("/data/local/tmp/ramboot_trace.log",
 		      O_WRONLY | O_CREAT | O_APPEND, 0644);
@@ -520,6 +571,10 @@ static int write_prejump_dump(struct stage *st, u32 e820_n)
 	int hrd;
 	u32 hdr_end;
 
+	/* No-op unless trace=1 (same gate as ramboot_trace). */
+	if (!ramboot_trace_enabled)
+		return 0;
+
 	f = filp_open("/data/local/tmp/ramboot_dump.log",
 		      O_WRONLY | O_CREAT | O_TRUNC, 0644);
 	if (IS_ERR(f))
@@ -705,8 +760,11 @@ static int ramboot_trace_worker(void *arg)
 	printk("<6>ramboot-trace-only kthread: start, esp=%p\n",
 	       __builtin_frame_address(0));
 
+	/* O_SYNC (0x1000) dropped: forcing NAND flushes between every write
+	 * destabilises the box post-DMA. The trace-only build's final printk
+	 * already tells us the worker reached the write. */
 	f = filp_open("/data/local/tmp/ramboot_trace.log",
-		      O_WRONLY | O_CREAT | O_TRUNC | 0x1000, 0644);
+		      O_WRONLY | O_CREAT | O_TRUNC, 0644);
 	if (IS_ERR(f)) {
 		printk("<3>ramboot-trace-only kthread: filp_open err=%ld\n",
 		       -(long)(unsigned long)f);
@@ -1027,17 +1085,21 @@ static int ramboot_worker(void *arg)
 		}
 	}
 
-	/* dry run: validate everything, free, return cleanly (no jump) */
-	f = filp_open("/data/local/tmp/ramboot/dryrun", O_RDONLY, 0);
-	if (!IS_ERR(f)) {
-		filp_close(f, 0);
-		for (j = 0; j < k_cnt; j++)
-			free_pages(st->k_pages[j] + PAGE_OFFSET, 0);
-		for (j = 0; j < i_cnt; j++)
-			free_pages(st->i_pages[j] + PAGE_OFFSET, 0);
-		free_pages(sv, STAGE_ORDER);
-		printk("<6>ramboot: DRYRUN ok, returning to stock OS\n");
-		return -11;
+	/* dry run: validate everything, free, return cleanly (no jump).
+	 * Gated on trace=1: the sentinel check is a NAND open+close, and
+	 * stock runs should never incur that post-DMA. */
+	if (ramboot_trace_enabled) {
+		f = filp_open("/data/local/tmp/ramboot/dryrun", O_RDONLY, 0);
+		if (!IS_ERR(f)) {
+			filp_close(f, 0);
+			for (j = 0; j < k_cnt; j++)
+				free_pages(st->k_pages[j] + PAGE_OFFSET, 0);
+			for (j = 0; j < i_cnt; j++)
+				free_pages(st->i_pages[j] + PAGE_OFFSET, 0);
+			free_pages(sv, STAGE_ORDER);
+			printk("<6>ramboot: DRYRUN ok, returning to stock OS\n");
+			return -11;
+		}
 	}
 
 	/* clear NX on the trampoline's PAE PDE/PTE so we can execute it */

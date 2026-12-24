@@ -32,9 +32,11 @@ typedef unsigned long long u64;
 
 /* Stock 2.6.35 exported symbols (kernel built -mregparm=3). */
 extern int  printk(const char *fmt, ...);
+extern int  snprintf(char *buf, unsigned long size, const char *fmt, ...);
 extern void *filp_open(const char *name, int flags, int mode);
 extern int  filp_close(void *filp, void *id);
 extern int  kernel_read(void *file, unsigned long off, char *buf, unsigned long n);
+extern int  vfs_write(void *file, const char *buf, unsigned long count, long long *pos);
 extern unsigned long __get_free_pages(unsigned int gfp, unsigned int order);
 extern void free_pages(unsigned long addr, unsigned int order);
 
@@ -42,7 +44,40 @@ extern void free_pages(unsigned long addr, unsigned int order);
 #define PAGE_SIZE    4096UL
 #define GFP_KERNEL   0xD0U                 /* __GFP_WAIT|IO|FS on 2.6.35 i386 */
 #define O_RDONLY     0
+#define O_WRONLY     1
+#define O_CREAT      0x40
+#define O_TRUNC      0x200
 #define IS_ERR(p)    ((unsigned long)(p) >= (unsigned long)-4095L)
+
+/*
+ * Kernel-mode file-write primitive. vfs_write() expects a __user buffer, so
+ * we flip the current task's addr_limit to KERNEL_DS (same mechanism
+ * kernel_read uses internally) and restore it afterwards. addr_limit lives
+ * at offset 24 in struct thread_info on 2.6.35 i386 (same offset the
+ * nandpwn exploit clobbers), and current_thread_info is esp aligned to
+ * THREAD_SIZE (8 KiB on this kernel).
+ */
+#define THREAD_SIZE      8192UL
+#define ADDR_LIMIT_OFF   24U
+#define KERNEL_DS_SEG    0xFFFFFFFFUL
+
+static inline unsigned long *ramboot_addr_limit(void)
+{
+	unsigned long esp;
+	__asm__ __volatile__("movl %%esp, %0" : "=r"(esp));
+	return (unsigned long *)((esp & ~(THREAD_SIZE - 1)) + ADDR_LIMIT_OFF);
+}
+
+static int k_write(void *f, const char *buf, unsigned long n, long long *pos)
+{
+	unsigned long *al = ramboot_addr_limit();
+	unsigned long saved = *al;
+	int r;
+	*al = KERNEL_DS_SEG;
+	r = vfs_write(f, buf, n, pos);
+	*al = saved;
+	return r;
+}
 
 /*
  * Payload destinations (phys). The kernel region is wide enough to hold the
@@ -392,6 +427,134 @@ __asm__(
 "ramboot_tramp_end:\n"
 );
 
+/*
+ * Write a plain-text dump of the hand-crafted boot_params + the target
+ * bzImage's first 512 bytes to /data/local/tmp/ramboot_dump.log, so a
+ * post-mortem on a silent target is possible after a power cycle: /data is
+ * on persistent storage (NAND), but this is a log file, not a boot-relevant
+ * write -- the stock OS is untouched. Returns 0 on success, non-zero on any
+ * failure (silently fatal: never block the jump on a dump failure).
+ */
+static int write_prejump_dump(struct stage *st, u32 e820_n)
+{
+	void *f, *vf;
+	char *buf;
+	long long pos = 0;
+	u32 n, i, off, cnt;
+	u8 *bp = st->boot_params;
+	u8 *hdr;
+	int hrd;
+	u32 hdr_end;
+
+	f = filp_open("/data/local/tmp/ramboot_dump.log",
+		      O_WRONLY | O_CREAT | O_TRUNC, 0644);
+	if (IS_ERR(f))
+		return -1;
+
+	buf = (char *)__get_free_pages(GFP_KERNEL, 1);  /* 8 KiB */
+	if (!buf) {
+		filp_close(f, 0);
+		return -12;
+	}
+	hdr = (u8 *)buf + 4096;                         /* reuse 2nd page */
+
+	/* Re-read the first 512 bytes of the target bzImage for the hex dump. */
+	hrd = 0;
+	vf = filp_open("/data/local/tmp/ramboot/vmlinuz", O_RDONLY, 0);
+	if (!IS_ERR(vf)) {
+		hrd = kernel_read(vf, 0, (char *)hdr, 512);
+		filp_close(vf, 0);
+	}
+	hdr_end = (hrd >= 0x202) ? (0x202U + hdr[0x201]) : 0x1f1U;
+	if (hdr_end < 0x202U || hdr_end > 0x270U)
+		hdr_end = 0x270U;
+
+	n = snprintf(buf, 4096,
+	    "=== ramboot pre-jump diagnostic ===\n"
+	    "bzImage: proto=0x%04x setup_hdr_len=%u init_size=%u "
+	    "pref_address=0x%llx relocatable=%u kernel_align=0x%x\n"
+	    "boot_params:\n"
+	    "  type_of_loader=0x%02x loadflags=0x%02x\n"
+	    "  code32_start=0x%08x ramdisk_image=0x%08x ramdisk_size=0x%08x\n"
+	    "  cmd_line_ptr=0x%08x hardware_subarch=%u\n"
+	    "  boot_flag=0x%04x header=0x%08x version=0x%04x\n"
+	    "  setup_data=0x%llx e820_entries=%u heap_end_ptr=0x%04x "
+	    "vid_mode=0x%04x\n"
+	    "cmdline='%s'\n",
+	    (hrd >= 0x208) ? *(u16 *)(hdr + 0x206) : 0U,
+	    hdr_end - 0x1f1,
+	    (hrd >= 0x264) ? *(u32 *)(hdr + 0x260) : 0U,
+	    (hrd >= 0x260) ? (unsigned long long)*(u64 *)(hdr + 0x258) : 0ULL,
+	    (hrd >= 0x235) ? hdr[0x234] : 0U,
+	    (hrd >= 0x234) ? *(u32 *)(hdr + 0x230) : 0U,
+	    bp[0x210], bp[0x211],
+	    *(u32 *)(bp + 0x214), *(u32 *)(bp + 0x218), *(u32 *)(bp + 0x21c),
+	    *(u32 *)(bp + 0x228), *(u32 *)(bp + 0x23c),
+	    *(u16 *)(bp + 0x1fe), *(u32 *)(bp + 0x202), *(u16 *)(bp + 0x206),
+	    (unsigned long long)*(u64 *)(bp + 0x250), (unsigned)bp[0x1e8],
+	    *(u16 *)(bp + 0x224), *(u16 *)(bp + 0x1fa),
+	    st->cmdline);
+	if (n > 0)
+		k_write(f, buf, n, &pos);
+
+	/* e820 table */
+	n = snprintf(buf, 4096, "e820:\n");
+	if (n > 0)
+		k_write(f, buf, n, &pos);
+	for (i = 0; i < e820_n && i < MAX_E820; i++) {
+		struct e820e *m = (struct e820e *)(bp + 0x2d0) + i;
+		n = snprintf(buf, 4096,
+		    "  [%u] 0x%016llx..0x%016llx type=%u\n",
+		    i, (unsigned long long)m->addr,
+		    (unsigned long long)(m->addr + m->size),
+		    m->type);
+		if (n > 0)
+			k_write(f, buf, n, &pos);
+	}
+
+	/*
+	 * First 512 bytes of the bzImage. The modern setup_header lives at
+	 * 0x1F1; the legacy bootsect is at 0x000..0x1F1 and ends at the
+	 * 0xAA55 marker at 0x1FE. Dumping the whole 512 B makes it easy to
+	 * eyeball the setup_sects byte at 0x1F1, the HdrS magic at 0x202,
+	 * and the setup_header_end_delta byte at 0x201.
+	 */
+	n = snprintf(buf, 4096,
+	    "bzImage[0x000..0x200] raw (hrd=%d):\n", hrd);
+	if (n > 0)
+		k_write(f, buf, n, &pos);
+	for (off = 0; off < 512 && off < (u32)hrd; off += 16) {
+		char *p = buf;
+		cnt = ((u32)hrd - off < 16) ? ((u32)hrd - off) : 16;
+		p += snprintf(p, 32, "  %04x: ", off);
+		for (i = 0; i < cnt; i++)
+			p += snprintf(p, 4, "%02x ", hdr[off + i]);
+		*p++ = '\n';
+		k_write(f, buf, p - buf, &pos);
+	}
+
+	/*
+	 * boot_params bytes 0x1E0..0x2A0 -- the window that holds e820_entries,
+	 * setup_header, and setup_data pointer -- so the on-disk record shows
+	 * what the target will actually read from %esi on entry.
+	 */
+	n = snprintf(buf, 4096, "boot_params[0x1E0..0x2A0] raw:\n");
+	if (n > 0)
+		k_write(f, buf, n, &pos);
+	for (off = 0x1E0; off < 0x2A0; off += 16) {
+		char *p = buf;
+		p += snprintf(p, 32, "  %04x: ", off);
+		for (i = 0; i < 16; i++)
+			p += snprintf(p, 4, "%02x ", bp[off + i]);
+		*p++ = '\n';
+		k_write(f, buf, p - buf, &pos);
+	}
+
+	filp_close(f, 0);
+	free_pages((unsigned long)buf, 1);
+	return 0;
+}
+
 static int read_to_pages(const char *path, u32 skip, u32 *pages, u32 maxp,
 			 u32 *count, u32 *bytes)
 {
@@ -448,6 +611,7 @@ int init_module(void)
 	u8 *hdr;
 	void *f;
 	u32 k_bytes = 0, i_bytes = 0, k_cnt = 0, i_cnt = 0, setup, poff, sub, j;
+	u32 e820_n = 0;
 	int hrd;
 	struct targs *ti;
 
@@ -601,8 +765,9 @@ int init_module(void)
 		}
 	}
 
-	printk("<6>ramboot: e820=%d subarch=%u cmdline='%s'\n",
-	       load_e820(st, scratch), sub, st->cmdline);
+	e820_n = (u32)load_e820(st, scratch);
+	printk("<6>ramboot: e820=%u subarch=%u cmdline='%s'\n",
+	       e820_n, sub, st->cmdline);
 	free_pages((unsigned long)scratch, 0);
 
 	/* dual-mapped PAE tables: identity va 0-1G + kernel va 0x80000000->pa 0-1G */
@@ -668,6 +833,20 @@ int init_module(void)
 		       *(u16 *)(bp + 0x206), *(u32 *)(bp + 0x260),
 		       (unsigned)bp[0x1e8],
 		       (unsigned long long)*(u64 *)(bp + 0x250));
+	}
+
+	/*
+	 * Mirror the printk dump to /data/local/tmp/ramboot_dump.log so a
+	 * post-mortem on a silent target survives power-cycle. Failures here
+	 * (file open, alloc, write) are logged and ignored -- the jump must
+	 * not depend on dump success.
+	 */
+	{
+		int dr = write_prejump_dump(st, e820_n);
+		if (dr)
+			printk("<4>ramboot: dump write failed (%d)\n", dr);
+		else
+			printk("<6>ramboot: dump -> /data/local/tmp/ramboot_dump.log\n");
 	}
 
 	/*

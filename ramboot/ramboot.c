@@ -40,6 +40,38 @@ extern int  vfs_write(void *file, const char *buf, unsigned long count, long lon
 extern unsigned long __get_free_pages(unsigned int gfp, unsigned int order);
 extern void free_pages(unsigned long addr, unsigned int order);
 
+/*
+ * kernel_thread spawns a fresh kernel task with its own clean 4 KiB stack
+ * page and a freshly-allocated thread_info (addr_limit inherited from the
+ * caller, which under nandpwn is already KERNEL_DS -- exactly what we want
+ * for filp_open on kernel .rodata paths and vfs_write on kernel buffers).
+ *
+ * Why this is the fix: nandpwn's DMA clobber writes ~2 KiB of 0xFF starting
+ * at thread_info[24] of the caller's own thread, which corrupts
+ *   addr_limit, restart_block, sysenter_return, previous_esp,
+ *   and the bottom ~2 KiB of the current task's kernel stack.
+ * sys_init_module -> load_module -> do_one_initcall -> our init_module runs
+ * on that same corrupted stack. VFS operations inside init_module (e.g.
+ * filp_open -> do_filp_open -> path_openat -> yaffs2 create) can drive the
+ * stack pointer into the 0xFF bottom half, and anything that then reads
+ * back a saved frame it did not itself push (for example, an interrupt
+ * handler saving/restoring previous_esp on the 4 KiB-stack IRQ switch path)
+ * reads 0xFF and faults.
+ *
+ * The fix: move all heavy lifting into a kernel_thread. kernel_thread
+ * returns in the caller (parent) immediately with a child PID, and the
+ * child runs on a *freshly allocated* thread_info + kernel-stack page,
+ * untouched by the DMA. init_module itself does nothing stack-heavy -- it
+ * just calls kernel_thread and returns 0 -- so the deep VFS path only ever
+ * runs on the new clean stack.
+ */
+extern int  kernel_thread(int (*fn)(void *), void *arg, unsigned long flags);
+
+/* linux/sched.h clone flags, replicated locally for the freestanding build. */
+#define CLONE_FS       0x00000200
+#define CLONE_FILES    0x00000400
+#define CLONE_SIGHAND  0x00000800
+
 #define PAGE_OFFSET  0x80000000UL          /* Revue stock kernel: 2G/2G split */
 #define PAGE_SIZE    4096UL
 #define GFP_KERNEL   0xD0U                 /* __GFP_WAIT|IO|FS on 2.6.35 i386 */
@@ -647,54 +679,79 @@ static u32 read_u32_file(const char *path, u32 dflt)
 
 #ifdef RAMBOOT_TRACE_ONLY
 /*
- * Trace-only debug build. init_module does exactly one thing: open
- * /data/local/tmp/ramboot_trace.log O_WRONLY|O_CREAT|O_TRUNC|O_SYNC, write
- * "enter\n" through the same k_write() / addr_limit path the full build
- * uses, close, and return -1 so the module unloads cleanly without the
- * kexec jump ever being reached. Purpose: isolate "does the on-disk trace
- * mechanism itself work?" from "does the full ramboot init get far enough
- * to call it?". If this build produces a file with "enter\n" after a
- * power cycle, the mechanism is sound and any missing trace in the full
- * build is a lifetime / preemption issue, not a broken write path.
+ * Trace-only debug build. All the VFS work (filp_open / vfs_write /
+ * filp_close) runs in a kernel_thread, so it uses a freshly allocated
+ * kernel-stack page -- NOT the nandpwn-corrupted one the module-loader
+ * call chain is running on. init_module itself just spawns the worker
+ * and returns success.
  *
  * O_SYNC (0x1000 on 2.6.35 i386) forces vfs_write to flush the data to
- * the backing filesystem before it returns, so even if the module's
- * caller tears things down right after we return, the data is already on
- * disk.
+ * the backing filesystem before the worker exits, so by the time the
+ * worker's final printk hits dmesg the trace file is already on disk.
+ *
+ * init_module returns 0 (module stays resident) because returning -1
+ * would tear down the module's .text immediately, and the kthread's
+ * instruction pointer is in that .text -- unloading mid-flight would
+ * crash the kernel on the very next scheduler tick. Harmless: rmmod
+ * ramboot_trace_only once the trace file is captured.
  */
-int init_module(void)
+static int ramboot_trace_worker(void *arg)
 {
 	void *f;
 	long long pos = 0;
 	static const char msg[] = "enter\n";
 	int r;
 
-	printk("<6>ramboot-trace-only: start\n");
+	printk("<6>ramboot-trace-only kthread: start, esp=%p\n",
+	       __builtin_frame_address(0));
 
 	f = filp_open("/data/local/tmp/ramboot_trace.log",
 		      O_WRONLY | O_CREAT | O_TRUNC | 0x1000, 0644);
 	if (IS_ERR(f)) {
-		printk("<3>ramboot-trace-only: filp_open err=%ld\n",
+		printk("<3>ramboot-trace-only kthread: filp_open err=%ld\n",
 		       -(long)(unsigned long)f);
-		return -2;
+		return 0;
 	}
 
 	r = k_write(f, msg, sizeof(msg) - 1, &pos);
-	printk("<6>ramboot-trace-only: k_write=%d pos=%lld\n",
+	printk("<6>ramboot-trace-only kthread: k_write=%d pos=%lld\n",
 	       r, (long long)pos);
 
 	filp_close(f, 0);
-	printk("<6>ramboot-trace-only: done, returning -1\n");
+	printk("<6>ramboot-trace-only kthread: done\n");
+	return 0;
+}
 
-	/* Returning non-zero makes the stock loader unload this module cleanly. */
-	return -1;
+int init_module(void)
+{
+	int pid;
+
+	printk("<6>ramboot-trace-only: insmod ok, spawning worker kthread\n");
+	pid = kernel_thread(ramboot_trace_worker, 0,
+			    CLONE_FS | CLONE_FILES | CLONE_SIGHAND);
+	printk("<6>ramboot-trace-only: kernel_thread = %d\n", pid);
+	if (pid < 0)
+		return pid;
+	return 0;
 }
 
 void cleanup_module(void) { }
 
 #else /* !RAMBOOT_TRACE_ONLY -- full warm-jump build */
 
-int init_module(void)
+/*
+ * The full warm-jump worker. Runs in a kernel_thread spawned by
+ * init_module so every deep VFS call and every page-alloc executes on a
+ * fresh kernel-stack page, not the nandpwn-corrupted one the module
+ * loader's call chain is running on. See the kernel_thread comment at
+ * the top of this file for why.
+ *
+ * The worker never returns via its normal exit path: on success it
+ * executes the kexec-style trampoline which replaces the kernel entirely.
+ * On any failure we fall through to `return err;` which calls do_exit --
+ * the module stays resident so a later rmmod can tear it down cleanly.
+ */
+static int ramboot_worker(void *arg)
 {
 	struct stage *st = 0;
 	unsigned long sv = 0;
@@ -1010,6 +1067,26 @@ int init_module(void)
 		"jmp *%%eax\n"
 		: : "b"(v2p(ti)), "D"(ti), "a"(st->tramp)
 		: "memory");
+	return 0;
+}
+
+int init_module(void)
+{
+	int pid;
+
+	printk("<6>ramboot: insmod ok, spawning worker kthread\n");
+	pid = kernel_thread(ramboot_worker, 0,
+			    CLONE_FS | CLONE_FILES | CLONE_SIGHAND);
+	printk("<6>ramboot: kernel_thread = %d\n", pid);
+	if (pid < 0)
+		return pid;
+	/*
+	 * Return 0 so the module stays resident while the worker runs on a
+	 * clean stack. On success the worker kexecs to a new kernel and the
+	 * old module context is thrown away wholesale -- cleanup_module is
+	 * never reached. On failure the worker returns via do_exit and the
+	 * stale module can be torn down with rmmod ramboot.
+	 */
 	return 0;
 }
 

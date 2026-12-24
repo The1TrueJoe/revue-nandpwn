@@ -168,6 +168,27 @@ static const struct ramboot_param __param_trace = {
 };
 
 /*
+ * dryrun=1: do the full staging (vmlinuz / initrd / cmdline / e820 /
+ * subarch / dtb reads, page allocs, boot_params build, trampoline
+ * setup), printk a KERN_ALERT summary of everything we'd hand to the
+ * target kernel, then free and return WITHOUT jumping. No /data writes
+ * on this path -- same hazard as the trace file.
+ *
+ * Load with:   revue-insmod ramboot.ko dryrun=1
+ * Read result: dmesg (grep "^<1>ramboot:" or "^ramboot:")
+ */
+static int ramboot_dryrun = 0;
+static const char __param_str_dryrun[] = "dryrun";
+__attribute__((section("__param"), used, aligned(4)))
+static const struct ramboot_param __param_dryrun = {
+	.name = __param_str_dryrun,
+	.perm = 0644,
+	.set  = (int (*)(const char *, void *))param_set_int,
+	.get  = (int (*)(char *, void *))param_get_int,
+	.arg  = &ramboot_dryrun,
+};
+
+/*
  * Append-one-line heartbeat trace. Each milestone in init_module writes a
  * single line ("stage=<name>\n") to /data/local/tmp/ramboot_trace.log so a
  * post-mortem on a silent target tells us how far init_module got. O_APPEND
@@ -821,7 +842,8 @@ static int ramboot_worker(void *arg)
 	int hrd;
 	struct targs *ti;
 
-	printk("<6>ramboot: Revue CE4100 warm-jump starting\n");
+	printk("<1>ramboot: ck00 kthread entry, esp=%p dryrun=%d\n",
+	       __builtin_frame_address(0), ramboot_dryrun);
 	ramboot_trace("enter");
 
 	/* contiguous, collision-free staging (128 KiB) */
@@ -844,6 +866,8 @@ static int ramboot_worker(void *arg)
 	}
 	st = (struct stage *)sv;
 	k_memset(st, 0, sizeof(*st));
+	printk("<1>ramboot: ck01 staging ok sv=0x%08lx st_phys=0x%08x\n",
+	       sv, v2p(st));
 
 	/* 4 KiB scratch page for header + e820 parsing (freed before the jump) */
 	scratch = (char *)__get_free_pages(GFP_KERNEL, 0);
@@ -864,9 +888,10 @@ static int ramboot_worker(void *arg)
 	}
 	hrd = kernel_read(f, 0, (char *)hdr, PAGE_SIZE);
 	filp_close(f, 0);
+	printk("<1>ramboot: ck02 vmlinuz hdr read=%d\n", hrd);
 	if (hrd < 1024 || hdr[0x202] != 'H' || hdr[0x203] != 'd' ||
 	    hdr[0x204] != 'r' || hdr[0x205] != 'S') {
-		printk("<3>ramboot: bad bzImage magic (rd=%d)\n", hrd);
+		printk("<1>ramboot: bad bzImage magic (rd=%d)\n", hrd);
 		free_pages((unsigned long)scratch, 0);
 		free_pages(sv, STAGE_ORDER);
 		return -22;
@@ -903,16 +928,16 @@ static int ramboot_worker(void *arg)
 		printk("<3>ramboot: kernel payload read failed\n");
 		return -5;
 	}
-	printk("<6>ramboot: kernel %u B (%u pages)\n", k_bytes, k_cnt);
+	printk("<1>ramboot: ck03 kernel %u B (%u pages)\n", k_bytes, k_cnt);
 	ramboot_trace("kernel_read");
 
 	if (read_to_pages("/data/local/tmp/ramboot/initrd", 0, st->i_pages, MAX_I_PAGES,
 			  &i_cnt, &i_bytes)) {
 		i_cnt = 0;
 		i_bytes = 0;
-		printk("<4>ramboot: no initrd\n");
+		printk("<1>ramboot: ck04 no initrd\n");
 	} else {
-		printk("<6>ramboot: initrd %u B (%u pages)\n", i_bytes, i_cnt);
+		printk("<1>ramboot: ck04 initrd %u B (%u pages)\n", i_bytes, i_cnt);
 	}
 	free_rejects();
 	ramboot_trace("initrd_read");
@@ -975,8 +1000,9 @@ static int ramboot_worker(void *arg)
 	}
 
 	ramboot_trace("boot_params_set");
+	printk("<1>ramboot: ck05 boot_params built, loading e820\n");
 	e820_n = (u32)load_e820(st, scratch);
-	printk("<6>ramboot: e820=%u subarch=%u cmdline='%s'\n",
+	printk("<1>ramboot: ck06 e820=%u subarch=%u cmdline='%s'\n",
 	       e820_n, sub, st->cmdline);
 	free_pages((unsigned long)scratch, 0);
 	ramboot_trace("e820_loaded");
@@ -1022,7 +1048,7 @@ static int ramboot_worker(void *arg)
 	ti->entry         = KERNEL_DST;
 	ti->tramp_phys    = v2p(st->tramp);
 
-	printk("<6>ramboot: stage=0x%08x tramp=0x%08x entry=0x%08x initrd=0x%08x\n",
+	printk("<1>ramboot: ck07 stage=0x%08x tramp=0x%08x entry=0x%08x initrd=0x%08x\n",
 	       v2p(st), ti->tramp_phys, KERNEL_DST, INITRD_DST);
 	ramboot_trace("trampoline_ready");
 
@@ -1085,21 +1111,49 @@ static int ramboot_worker(void *arg)
 		}
 	}
 
-	/* dry run: validate everything, free, return cleanly (no jump).
-	 * Gated on trace=1: the sentinel check is a NAND open+close, and
-	 * stock runs should never incur that post-DMA. */
-	if (ramboot_trace_enabled) {
-		f = filp_open("/data/local/tmp/ramboot/dryrun", O_RDONLY, 0);
-		if (!IS_ERR(f)) {
-			filp_close(f, 0);
-			for (j = 0; j < k_cnt; j++)
-				free_pages(st->k_pages[j] + PAGE_OFFSET, 0);
-			for (j = 0; j < i_cnt; j++)
-				free_pages(st->i_pages[j] + PAGE_OFFSET, 0);
-			free_pages(sv, STAGE_ORDER);
-			printk("<6>ramboot: DRYRUN ok, returning to stock OS\n");
-			return -11;
-		}
+	/* Dry run via module param. No /data I/O on this path.
+	 * Prints a concentrated KERN_ALERT (<1>) summary of everything
+	 * we would hand the target kernel, frees the staged pages, and
+	 * returns without jumping. */
+	if (ramboot_dryrun) {
+		u8 *bp = st->boot_params;
+		printk("<1>ramboot: ======= DRYRUN SUMMARY =======\n");
+		printk("<1>ramboot: dry kernel=%u B pages=%u -> KERNEL_DST=0x%08x\n",
+		       k_bytes, k_cnt, KERNEL_DST);
+		printk("<1>ramboot: dry initrd=%u B pages=%u -> INITRD_DST=0x%08x%s\n",
+		       i_bytes, i_cnt, INITRD_DST,
+		       i_bytes ? "" : " (none)");
+		printk("<1>ramboot: dry cmdline='%s'\n", st->cmdline);
+		printk("<1>ramboot: dry bp proto=0x%04x setup_hdr=%u init_size=%u "
+		       "pref=0x%llx\n",
+		       (hrd >= 0x208) ? *(u16 *)(hdr + 0x206) : 0U,
+		       (hrd >= 0x202) ? (0x202U + hdr[0x201] - 0x1f1U) : 0U,
+		       *(u32 *)(bp + 0x260),
+		       (unsigned long long)*(u64 *)(hdr + 0x258));
+		printk("<1>ramboot: dry bp tol=0x%02x lf=0x%02x c32=0x%08x "
+		       "entry=0x%08x rd=0x%08x rdsz=0x%08x\n",
+		       bp[0x210], bp[0x211],
+		       *(u32 *)(bp + 0x214), KERNEL_DST,
+		       *(u32 *)(bp + 0x218), *(u32 *)(bp + 0x21c));
+		printk("<1>ramboot: dry bp cl=0x%08x sub=%u boot_flag=0x%04x "
+		       "hdr=0x%08x ver=0x%04x\n",
+		       *(u32 *)(bp + 0x228), *(u32 *)(bp + 0x23c),
+		       *(u16 *)(bp + 0x1fe), *(u32 *)(bp + 0x202),
+		       *(u16 *)(bp + 0x206));
+		printk("<1>ramboot: dry bp e820_n=%u setup_data=0x%llx "
+		       "heap_end=0x%04x vid_mode=0x%04x\n",
+		       (unsigned)bp[0x1e8],
+		       (unsigned long long)*(u64 *)(bp + 0x250),
+		       *(u16 *)(bp + 0x224), *(u16 *)(bp + 0x1fa));
+		printk("<1>ramboot: dry stage=0x%08x tramp=0x%08x\n",
+		       v2p(st), v2p(st->tramp));
+		printk("<1>ramboot: ===== DRYRUN END (no jump) =====\n");
+		for (j = 0; j < k_cnt; j++)
+			free_pages(st->k_pages[j] + PAGE_OFFSET, 0);
+		for (j = 0; j < i_cnt; j++)
+			free_pages(st->i_pages[j] + PAGE_OFFSET, 0);
+		free_pages(sv, STAGE_ORDER);
+		return 0;
 	}
 
 	/* clear NX on the trampoline's PAE PDE/PTE so we can execute it */
@@ -1123,7 +1177,8 @@ static int ramboot_worker(void *arg)
 		}
 	}
 
-	printk("<6>ramboot: JUMPING\n");
+	printk("<1>ramboot: ck08 NX cleared on trampoline, about to JUMP\n");
+	printk("<1>ramboot: JUMPING\n");
 	ramboot_trace("jumping");
 	__asm__ __volatile__(
 		"jmp *%%eax\n"
